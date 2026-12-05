@@ -25,6 +25,7 @@ MINUTOS = float(os.environ.get('MINUTOS', '320'))
 TRABAJOS = int(os.environ.get('TRABAJOS', str(max(1, (os.cpu_count() or 2) - 1))))
 MAX_PAGINAS = int(os.environ.get('MAX_PAGINAS', '400'))
 MAX_MB = float(os.environ.get('MAX_MB', '120'))
+LIMITE = int(os.environ.get('LIMITE', '0') or 0)           # pruebas: como mucho esta cantidad por máquina
 
 
 def uno(item):
@@ -82,6 +83,8 @@ def main():
     lista = buzon.pendientes()
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido
+    if LIMITE:
+        mia = mia[:LIMITE]
     print(f'Parte {PARTE + 1} de {PARTES}: {len(mia)} pendientes (de {len(lista)} en total), {TRABAJOS} a la vez', flush=True)
     cuenta = {}
     with cf.ProcessPoolExecutor(max_workers=TRABAJOS) as ex:

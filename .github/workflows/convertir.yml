@@ -9,6 +9,9 @@ on:
         description: 'Tanda grande: 20 máquinas a la vez (para la primera pasada)'
         type: boolean
         default: true
+      limite:
+        description: 'Prueba: como mucho esta cantidad de archivos por máquina (0 = todos)'
+        default: '0'
 
 permissions:
   contents: write                # solo para el latido mensual (GitHub apaga lo programado sin actividad)
@@ -43,6 +46,7 @@ jobs:
           PARTE: ${{ matrix.parte }}
           PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && '20' || '4' }}
           MINUTOS: '320'
+          LIMITE: ${{ inputs.limite || '0' }}
           OMP_THREAD_LIMIT: '1'
         run: python -m conversor.principal
 

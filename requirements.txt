@@ -1,0 +1,9 @@
+pymupdf==2.2.*
+numpy
+opencv-python-headless
+scikit-image
+python-docx
+pyspellchecker
+img2pdf
+pillow
+requests

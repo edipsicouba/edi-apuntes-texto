@@ -34,8 +34,8 @@ def _pedir(datos, intentos=4):
     raise RuntimeError('el buzón no respondió')
 
 
-def pendientes():
-    return _pedir({'accion': 'pendientes'})['lista']
+def pendientes(modo='normal'):
+    return _pedir({'accion': 'pendientes', 'modo': modo})['lista']
 
 
 def estado(id_, estado_, **extra):
@@ -48,6 +48,37 @@ def subir(id_, pdf, docx, **extra):
     with open(docx, 'rb') as f:
         w = base64.b64encode(f.read()).decode()
     return _pedir(dict({'accion': 'subir', 'id': id_, 'pdf': p, 'docx': w}, **extra))
+
+
+def restaurar(id_, motivo=''):
+    """Vuelve el PDF a su versión escaneada (la guardada al convertirlo). Devuelve la respuesta del buzón."""
+    datos = dict(accion='restaurar', id=id_, motivo=motivo, clave=CLAVE)
+    r = requests.post(URL, json=datos, timeout=300)
+    return r.json() if r.status_code == 200 else {'ok': False, 'error': f'HTTP {r.status_code}'}
+
+
+def control(id_, **datos):
+    """Anota el semáforo en la hoja «Control de calidad»."""
+    return _pedir(dict({'accion': 'control', 'id': id_}, **datos))
+
+
+def bajar_archivo(id_, destino, magia):
+    """Baja un archivo compartido con enlace (por ejemplo el Word) y comprueba que empiece como debe."""
+    url = f'https://drive.usercontent.google.com/download?id={id_}&export=download&confirm=t'
+    for k in range(3):
+        try:
+            with requests.get(url, stream=True, timeout=300) as r:
+                if r.status_code == 200 and 'html' not in r.headers.get('content-type', ''):
+                    with open(destino, 'wb') as f:
+                        for trozo in r.iter_content(1 << 20):
+                            f.write(trozo)
+                    with open(destino, 'rb') as f:
+                        if f.read(len(magia)) == magia:
+                            return True
+        except requests.RequestException:
+            pass
+        time.sleep(5 * (k + 1))
+    return False
 
 
 def bajar(id_, destino):

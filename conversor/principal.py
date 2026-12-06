@@ -7,7 +7,10 @@ Cada archivo:
   4. si la lectura salió floja (máquina de escribir, fotocopia gastada) se anota «Difícil» y no se sube,
   5. si salió bien, el buzón reemplaza el PDF del EDI por el nuevo (mismo enlace) y guarda el Word.
 
-Variables: PARTE / PARTES (qué porción le toca a esta máquina), MINUTOS (tiempo máximo), TRABAJOS (en paralelo).
+Variables: PARTE / PARTES (qué porción le toca a esta máquina), MINUTOS (tiempo máximo), TRABAJOS (en paralelo),
+MODO: «normal» (pendientes) o «rehacer» (los ya convertidos con el programa anterior: se devuelven al escaneo,
+se convierten de nuevo con el programa corregido y solo se reemplazan si pasan el semáforo).
+Desde el 6/12/2026 nada se reemplaza sin pasar el semáforo (semaforo.py); el resultado va a «Control de calidad».
 """
 import concurrent.futures as cf
 import hashlib
@@ -17,7 +20,7 @@ import tempfile
 import time
 import traceback
 
-from . import buzon, clasificar, texto
+from . import buzon, clasificar, semaforo, texto
 
 PARTES = int(os.environ.get('PARTES', '1'))
 PARTE = int(os.environ.get('PARTE', '0'))
@@ -26,6 +29,8 @@ TRABAJOS = int(os.environ.get('TRABAJOS', str(max(1, (os.cpu_count() or 2) - 1))
 MAX_PAGINAS = int(os.environ.get('MAX_PAGINAS', '400'))
 MAX_MB = float(os.environ.get('MAX_MB', '120'))
 LIMITE = int(os.environ.get('LIMITE', '0') or 0)           # pruebas: como mucho esta cantidad por máquina
+MODO = os.environ.get('MODO', 'normal') or 'normal'
+PROGRAMA = 2                                              # versión del programa (orden de columnas, láminas, semáforo)
 
 
 def uno(item):
@@ -50,23 +55,85 @@ def uno(item):
         if paginas > MAX_PAGINAS:
             buzon.estado(id_, 'Grande', paginas=paginas, detalle=f'{paginas} páginas')
             return id_, 'Grande', 0
-        docx = os.path.join(tmp, 'texto.docx')
-        r = texto.convertir(pdf, docx, item.get('titulo') or 'Texto')
-        if r['dificil']:
-            buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle=f'{int(r["flojas"] * 100)} % de páginas flojas')
-            return id_, 'Difícil', time.time() - t0
-        texto.a_pdf(docx, tmp)
-        salida = os.path.join(tmp, 'texto.pdf')
-        if not os.path.exists(salida):
-            buzon.estado(id_, 'Error', detalle='no se pudo armar el PDF')
+        return convertir_y_subir(item, pdf, paginas, tmp, t0)
+
+
+def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
+    """Convierte, mide con el semáforo y reemplaza solo si no sale rojo. Anota todo en «Control de calidad»."""
+    id_ = item['id']
+    docx = os.path.join(tmp, 'texto.docx')
+    r = texto.convertir(pdf, docx, item.get('titulo') or 'Texto')
+    datos = dict(columnas=r.get('paginas_columnas', 0), imagenes=r.get('paginas_imagen', 0), subrayadas=r.get('paginas_subrayadas', 0))
+    antes = {}
+    if viejo is not None:
+        mv, par = viejo
+        try:
+            par = semaforo.parecido(par, docx) if isinstance(par, str) else par
+        except Exception:
+            par = None
+        c, mot = semaforo.color_antes(mv, r, par)
+        antes = dict(antes=c, motivo_antes=mot, parecido=par if par is not None else '')
+    if r['dificil']:
+        buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle=r.get('motivo') or 'lectura floja')
+        buzon.control(id_, ahora='rojo', motivo_ahora=r.get('motivo') or 'lectura floja', accion='queda el escaneo', **antes, **datos)
+        return id_, 'Difícil', time.time() - t0
+    texto.a_pdf(docx, tmp)
+    salida = os.path.join(tmp, 'texto.pdf')
+    if not os.path.exists(salida):
+        buzon.estado(id_, 'Error', detalle='no se pudo armar el PDF')
+        return id_, 'Error', 0
+    m = semaforo.medir(docx, paginas)
+    raras = f"{m['desconocidas']:.1f}" if viejo is None or not viejo[0] else f"{viejo[0]['desconocidas']:.1f} → {m['desconocidas']:.1f}"
+    if m['color'] == 'rojo':
+        buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle='semáforo: ' + m['motivo'])
+        buzon.control(id_, ahora='rojo', motivo_ahora=m['motivo'], raras=raras, accion='queda el escaneo', **antes, **datos)
+        return id_, 'Difícil', time.time() - t0
+    j = buzon.subir(id_, salida, docx, paginas=paginas, confianza=r['confianza'], palabras=r['palabras'],
+                    programa=PROGRAMA, semaforo=m['color'], motivo=m['motivo'])
+    if j.get('pausa'):
+        return id_, 'Pausa', time.time() - t0
+    if j.get('estado') == 'Difícil':
+        buzon.control(id_, ahora='rojo', motivo_ahora='poco texto por página: casi todo imágenes', raras=raras, accion='queda el escaneo', **antes, **datos)
+        return id_, 'Difícil', time.time() - t0
+    buzon.control(id_, ahora=m['color'], motivo_ahora=m['motivo'], raras=raras, accion='convertido con el programa corregido', **antes, **datos)
+    return id_, 'Convertido', time.time() - t0
+
+
+def rehacer(item):
+    """Un PDF convertido con el programa anterior: se guarda el Word viejo para comparar, el PDF vuelve al
+    escaneo y se convierte de nuevo. Si la versión nueva sale roja, queda el escaneo."""
+    id_ = item['id']
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        mv, viejo_docx = None, os.path.join(tmp, 'viejo.docx')
+        if item.get('word') and buzon.bajar_archivo(item['word'], viejo_docx, b'PK'):
+            try:
+                mv = semaforo.medir(viejo_docx, item.get('paginas'))
+            except Exception:
+                mv = None
+        j = buzon.restaurar(id_, motivo='se vuelve a convertir con el programa corregido (6/12)')
+        if not j.get('ok'):
+            buzon.control(id_, accion='sin rehacer: ' + str(j.get('error', ''))[:120])
+            return id_, 'SinRehacer', 0
+        pdf = os.path.join(tmp, 'original.pdf')
+        if not buzon.bajar(id_, pdf):
+            buzon.estado(id_, 'Error', detalle='no se pudo bajar el escaneo restaurado')
             return id_, 'Error', 0
-        buzon.subir(id_, salida, docx, paginas=paginas, confianza=r['confianza'], palabras=r['palabras'])
-        return id_, 'Convertido', time.time() - t0
+        try:
+            tipo, paginas, prop = clasificar.clasificar(pdf)
+        except Exception as e:
+            buzon.estado(id_, 'Error', detalle=f'no abre como PDF: {type(e).__name__}')
+            return id_, 'Error', 0
+        if paginas > MAX_PAGINAS:
+            buzon.estado(id_, 'Grande', paginas=paginas, detalle=f'{paginas} páginas')
+            return id_, 'Grande', 0
+        par = viejo_docx if mv else None
+        return convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=(mv, par))
 
 
 def seguro(item):
     try:
-        return uno(item)
+        return rehacer(item) if MODO == 'rehacer' else uno(item)
     except SystemExit:
         raise
     except Exception as e:
@@ -80,12 +147,12 @@ def seguro(item):
 
 def main():
     limite = time.time() + MINUTOS * 60
-    lista = buzon.pendientes()
+    lista = buzon.pendientes(MODO)
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido
     if LIMITE:
         mia = mia[:LIMITE]
-    print(f'Parte {PARTE + 1} de {PARTES}: {len(mia)} pendientes (de {len(lista)} en total), {TRABAJOS} a la vez', flush=True)
+    print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} pendientes (de {len(lista)} en total), {TRABAJOS} a la vez', flush=True)
     cuenta = {}
     with cf.ProcessPoolExecutor(max_workers=TRABAJOS) as ex:
         enviados = {}

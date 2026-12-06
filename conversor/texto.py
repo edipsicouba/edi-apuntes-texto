@@ -3,6 +3,7 @@
 # notas al pie y figuras, y marca dónde empieza cada página del original para poder citar.
 import pymupdf, numpy as np, cv2, subprocess, tempfile, os, re, json, statistics, sys, shutil
 from . import imagen as M
+from . import orden as O
 from .clasificar import es_escaneo
 from docx import Document
 from docx.shared import Pt, Cm, RGBColor
@@ -46,7 +47,18 @@ def preparar(g):
     # los escaneos de 1 bit traen las sombras en puntitos: suavizados, el OCR lee las letras del lomo
     bitonal = np.isin(g[::5, ::5], [0, 255]).mean() > .7
     ocr_img = plano(cv2.GaussianBlur(g, (0, 0), 1.6)) if bitonal else plano(g)
-    return (ocr_img, plano(g)), b, M.doble(g)
+    # rayas horizontales largas (subrayados a mano, filetes de cuadros): fuera de la imagen que lee el OCR,
+    # porque le parten los renglones. La figura conserva todo. Se mide cuánto pesan: mucho subrayado = difícil.
+    inv = (b < 128).astype(np.uint8)
+    hor = cv2.morphologyEx(inv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (max(40, g.shape[1] // 25), 1)))
+    hor = cv2.dilate(hor, np.ones((5, 3), np.uint8))
+    ocr_img = ocr_img.copy(); ocr_img[hor > 0] = 255
+    k = max(40, g.shape[1] // 25)
+    ver = cv2.morphologyEx(inv, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, k)))
+    tinta_total = max(1, int(inv.sum()))
+    # subrayado a mano: mucha raya horizontal y casi nada vertical (un cuadro con filetes tiene las dos)
+    subrayada = float(hor.sum()) / tinta_total > .06 and float(ver.sum()) / tinta_total < .01
+    return (ocr_img, plano(g)), b, M.doble(g), subrayada
 
 def lomo(pal, w):
     # columna con menos palabras encima cerca del centro: ahí se separan las dos páginas
@@ -60,14 +72,26 @@ def lomo(pal, w):
         t = max(cortes, key=len); return int(t[len(t) // 2])
     return int(zona[np.argmin(cob[zona])])
 
-def hojas_de(imgs, b, x):
+def tinta(bb):
+    # proporción de tinta en la hoja (sin los bordes, donde suele estar el canto del libro)
+    h, w = bb.shape
+    c = bb[int(h * .05):int(h * .95), int(w * .05):int(w * .95)]
+    return float((c < 128).mean()) if c.size else 0.0
+
+def hojas_de(imgs, b, x, diag=None):
     img, fig = imgs
     h, w = img.shape
     if x is None:
         return [(fig, b, [p for p in ocr(img) if p['conf'] > 10 or len(p['t']) > 2], None)]
     # cada página por separado, con un margen de solapamiento para no cortar palabras en el lomo
     ext = int(.03 * w)
-    izq = [p for p in ocr(img[:, :x + ext]) if (p['conf'] > 10 or len(p['t']) > 2) and p['x'] + p['w'] / 2 < x]
+    izq0 = [p for p in ocr(img[:, :x + ext]) if (p['conf'] > 10 or len(p['t']) > 2)]
+    # si el corte pasa por el medio de renglones, no era una hoja doble: se lee entera
+    cruzan = [p for p in izq0 if p['x'] < x - 3 and p['x'] + p['w'] > x + 3 and p['conf'] > 50 and len(p['t']) > 2]
+    if len(cruzan) >= 3:
+        if diag is not None: diag['dobles_descartadas'] = diag.get('dobles_descartadas', 0) + 1
+        return [(fig, b, [p for p in ocr(img) if p['conf'] > 10 or len(p['t']) > 2], None)]
+    izq = [p for p in izq0 if p['x'] + p['w'] / 2 < x]
     der = [dict(p, x=p['x'] - ext) for p in ocr(img[:, x - ext:]) if (p['conf'] > 10 or len(p['t']) > 2) and p['x'] + p['w'] / 2 >= ext]
     # basura del lomo: palabras dudosas pegadas al corte
     izq = [p for p in izq if not (p['conf'] < 50 and p['x'] + p['w'] > x - .06 * w)]
@@ -75,7 +99,7 @@ def hojas_de(imgs, b, x):
     out = []
     for (im, bb, ps, lado) in ((fig[:, :x], b[:, :x], izq, 'izq'), (fig[:, x:], b[:, x:], der, 'der')):
         letras = sum(len(p['t']) for p in ps if p['conf'] > 50)
-        if letras < 40: continue                          # media hoja en blanco, canto o tapa
+        if letras < 40 and tinta(bb) < .02: continue      # media hoja en blanco o canto
         out.append((im, bb, ps, lado))
     return out
 
@@ -91,11 +115,10 @@ def ocr(img):
     return pal
 
 def renglones(pal, lado=None):
-    g = {}
-    for p in pal: g.setdefault((p['b'], p['p'], p['l']), []).append(p)
+    # los pedazos de un mismo renglón visual van juntos (el OCR los parte con los subrayados a mano)
     out = []
-    for k, ws in g.items():
-        ws.sort(key=lambda p: p['x'])
+    for ln in O.fusionar(O.lineas(pal))[0]:
+        k, ws = ln['k'], ln['ws']
         ws = recortar(ws, lado)
         x0 = min(p['x'] for p in ws); x1 = max(p['x'] + p['w'] for p in ws)
         y0 = min(p['y'] for p in ws); y1 = max(p['y'] + p['h'] for p in ws)
@@ -124,7 +147,7 @@ def graficos(b):
 def unir(c1, c2, m=0):
     return not (c1[2] + m < c2[0] or c2[2] + m < c1[0] or c1[3] + m < c2[1] or c2[3] + m < c1[1])
 
-def pagina(img, b, pal, lado=None):
+def pagina(img, b, pal, lado=None, caja=None):
     hh, ww = img.shape
     pal = [p for p in pal if not (p['conf'] < 45 and (p['x'] < .04 * ww or p['x'] + p['w'] > .96 * ww or p['y'] < .03 * hh or p['y'] + p['h'] > .97 * hh))]
     rs = [r for r in renglones(pal, lado) if len(re.sub(r'\W', '', r['txt'])) > 2 or r['conf'] > 70]
@@ -157,6 +180,8 @@ def pagina(img, b, pal, lado=None):
                 fuera.add(idx)
     # figuras y tablas: trazos gráficos más renglones con columnas separadas o ilegibles
     zonas = [c + ['g'] for c in graficos(b)]
+    if caja is not None:   # página a columnas: cada región se queda con las figuras que caen en ella
+        zonas = [z for z in zonas if caja[0] <= (z[0] + z[2]) / 2 < caja[2] and caja[1] <= (z[1] + z[3]) / 2 < caja[3]]
     for i, r in enumerate(rs):
         if i in fuera: continue
         tabla = sum(1 for g in r['huecos'] if g > 2.2 * mh) >= 2
@@ -231,7 +256,9 @@ def pagina(img, b, pal, lado=None):
         nuevo = (par is None or titulo or (par and par['tipo'] == 'titulo') or nota != (par['tipo'] == 'nota')
                  or (r['x0'] - izq > 1.2 * mh and (r['x1'] - r['x0']) < (der - izq) * .97 and (prev is None or r['x0'] - prev['x0'] > 1.0 * mh))
                  or (prev and r['y0'] - prev['y1'] > 1.1 * mh)
-                 or (prev and prev['x1'] < der - 3 * mh and re.search(r'[.:?!»”"]$', prev['txt'])))
+                 or (prev and prev['x1'] < der - 3 * mh and re.search(r'[.:?!»”"]$', prev['txt']))
+                 # renglón anterior corto y este empieza con mayúscula, número o viñeta: lista, opciones, diálogo
+                 or (prev and prev['x1'] < der - 6 * mh and re.match(r'[A-ZÁÉÍÓÚÑ¿¡"“«(0-9•\-–]', txt)))
         # renglón que sigue al anterior: palabra cortada o empieza en minúscula sin punto antes
         if nuevo and par and par['tipo'] == 'parrafo' and not titulo and not nota and prev and prev['y0'] < r['y0'] and r['y0'] - prev['y1'] < 1.1 * mh:
             if re.search(r'[A-Za-zÁÉÍÓÚÑáéíóúñ][-¬]$', prev['txt']) or (re.match(r'[a-záéíóúñ(«“"]', txt) and not re.search(r'[.:?!»”"]$', prev['txt'])):
@@ -306,12 +333,28 @@ def pagina_digital(p):
 def convertir(origen, destino_docx, titulo, paginas=None):
     d = pymupdf.open(origen)
     hojas = []
+    diag = dict(paginas_columnas=0, paginas_imagen=0, dobles_descartadas=0, paginas_subrayadas=0, paginas_escaneadas=0)
     for i in (paginas if paginas is not None else range(len(d))):
         if not es_escaneo(d[i]) and len(d[i].get_text().strip()) > 200:
             hojas.append(pagina_digital(d[i])); continue
-        img, b, doble = preparar(M.render(d[i]))
-        for im, bb, ps, lado in hojas_de(img, b, doble):
-            hojas.append(pagina(im, bb, ps, lado))
+        img, b, doble, rayas = preparar(M.render(d[i]))
+        if rayas: diag['paginas_subrayadas'] += 1
+        diag['paginas_escaneadas'] += 1
+        for im, bb, ps, lado in hojas_de(img, b, doble, diag):
+            H, W = im.shape
+            regs = O.dividir(ps, W, H)
+            if len(regs) > 1: diag['paginas_columnas'] += 1
+            parte = []
+            for k, (ws, caja, col) in enumerate(regs):
+                hj = pagina(im, bb, ws, lado, caja if col else None)
+                hj['misma'] = k > 0                   # sigue siendo la misma página del original (otra columna)
+                parte.append(hj)
+            # página que es casi toda imagen (lámina, foto, cuadro): va entera como figura, no se pierde
+            if sum(hj['palabras'] for hj in parte) < 25 and tinta(bb) >= .02:
+                rec = M.recorte(im)
+                parte = [dict(num=None, elems=[dict(tipo='figura', img=rec if rec is not None else im, y=0)], conf=0, palabras=0, imagen=True, misma=False)]
+                diag['paginas_imagen'] += 1
+            hojas.extend(parte)
     # encabezados y pies que se repiten en muchas páginas (editorial, título del libro): fuera
     def clave(t): return re.sub(r'[^a-záéíóúñ]', '', t.lower())[:40]
     from collections import Counter
@@ -319,11 +362,19 @@ def convertir(origen, destino_docx, titulo, paginas=None):
     for hj in hojas:
         hj['elems'] = [e for e in hj['elems'] if e['tipo'] == 'figura' or len(e['txt']) >= 70 or rep[clave(e['txt'])] < 3 or not clave(e['txt'])]
     # numeración del original: completa huecos a partir de los números detectados
-    nums = [hj['num'] for hj in hojas]
-    for i, n in enumerate(nums):
+    grupo, g = [], -1
+    for hj in hojas:
+        if not hj.get('misma'): g += 1
+        grupo.append(g)
+    por_grupo = {}
+    for hj, gg in zip(hojas, grupo):
+        if hj['num'] is not None and gg not in por_grupo: por_grupo[gg] = hj['num']
+    gnums = [por_grupo.get(gg) for gg in range(g + 1)]
+    for i, n in enumerate(gnums):
         if n is None:
-            ant = next(((j, nums[j]) for j in range(i - 1, -1, -1) if nums[j] is not None), None)
-            nums[i] = ant[1] + (i - ant[0]) if ant else None
+            ant = next(((j, gnums[j]) for j in range(i - 1, -1, -1) if gnums[j] is not None), None)
+            gnums[i] = ant[1] + (i - ant[0]) if ant else None
+    nums = [gnums[gg] for gg in grupo]
     doc = Document()
     sec = doc.sections[0]
     sec.page_height, sec.page_width = Cm(29.7), Cm(21.0)
@@ -341,11 +392,13 @@ def convertir(origen, destino_docx, titulo, paginas=None):
         r = p.add_run(f' [{n}] ' if n is not None else ' [·] '); r.font.size = Pt(8); r.font.color.rgb = RGBColor(0x6A, 0x32, 0xC9)
     for hj, n in zip(hojas, nums):
         primero = True
+        marcar = not hj.get('misma')       # otra columna de la misma página: sin marca nueva
         for e in hj['elems']:
             if e['tipo'] == 'figura':
                 with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as f: cv2.imwrite(f.name, e['img'])
                 ancho = min(16.4, e['img'].shape[1] / e.get('dpi', DPI) * 2.54)
-                if primero: m = doc.add_paragraph(); marca(m, n); primero = False
+                if primero and marcar: m = doc.add_paragraph(); marca(m, n)
+                primero = False
                 doc.add_picture(f.name, width=Cm(ancho)); doc.paragraphs[-1].alignment = WD_ALIGN_PARAGRAPH.CENTER
                 os.unlink(f.name); ultimo = None; continue
             if e['tipo'] == 'nota':
@@ -360,22 +413,26 @@ def convertir(origen, destino_docx, titulo, paginas=None):
                         tt = run.text.rstrip()
                         if tt.endswith(frag + '-') or tt.endswith(frag + '¬'):
                             run.text = tt[:len(tt) - len(frag) - 1].rstrip() + ' '; break
-                    marca(ultimo, n); ultimo.add_run(frag + e['txt'])
+                    if marcar: marca(ultimo, n)
+                    else: ultimo.add_run(' ')
+                    ultimo.add_run(frag + e['txt'])
                 else:
-                    marca(ultimo, n); ultimo.add_run(e['txt'])
+                    if marcar: marca(ultimo, n)
+                    else: ultimo.add_run(' ')
+                    ultimo.add_run(e['txt'])
             else:
                 if e['tipo'] == 'titulo':
                     p = doc.add_paragraph(); 
-                    if primero: marca(p, n)
+                    if primero and marcar: marca(p, n)
                     rr = p.add_run(e['txt']); rr.bold = True; rr.font.size = Pt(13)
                     p.paragraph_format.space_before = Pt(10); p.paragraph_format.keep_with_next = True
                 else:
                     p = doc.add_paragraph(); p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                    if primero: marca(p, n)
+                    if primero and marcar: marca(p, n)
                     p.add_run(e['txt']); p.paragraph_format.first_line_indent = Cm(0.6)
                 ultimo = p
             primero = False
-        if primero:  # página sin texto reconocido
+        if primero and marcar:  # página sin texto reconocido
             m = doc.add_paragraph(); marca(m, n); ultimo = None
     if notas:
         doc.add_paragraph().add_run('Notas').bold = True
@@ -386,9 +443,13 @@ def convertir(origen, destino_docx, titulo, paginas=None):
     ocr = [hj for hj in hojas if not hj.get('digital') and hj['palabras'] >= 30]
     conf = sum(hj['conf'] * hj['palabras'] for hj in ocr) / max(1, sum(hj['palabras'] for hj in ocr)) if ocr else 100
     flojas = sum(1 for hj in ocr if hj['conf'] < 85) / max(1, len(ocr))
-    return dict(paginas_original=len(d), paginas_libro=len(hojas), confianza=round(conf, 1), palabras=sum(hj['palabras'] for hj in hojas),
-                numeradas=sum(1 for x in nums if x is not None), flojas=round(flojas, 2),
-                dificil=bool(ocr) and (conf < 88 or flojas > .25))
+    subr = diag['paginas_subrayadas'] / max(1, diag['paginas_escaneadas'])
+    motivo = ''
+    if bool(ocr) and (conf < 88 or flojas > .25): motivo = f'lectura floja: {int(flojas * 100)} % de páginas flojas'
+    elif subr >= .35: motivo = f'subrayados o marcas a mano en {int(subr * 100)} % de las páginas'
+    return dict(paginas_original=len(d), paginas_libro=g + 1, confianza=round(conf, 1), palabras=sum(hj['palabras'] for hj in hojas),
+                numeradas=sum(1 for x in gnums if x is not None), flojas=round(flojas, 2),
+                dificil=bool(motivo), motivo=motivo, **diag)
 
 def a_pdf(docx, carpeta):
     # perfil propio de LibreOffice por proceso: varios a la vez no se pisan

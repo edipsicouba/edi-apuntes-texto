@@ -7,3 +7,4 @@ pyspellchecker
 img2pdf
 pillow
 requests
+spylls

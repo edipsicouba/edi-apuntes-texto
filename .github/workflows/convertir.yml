@@ -12,6 +12,11 @@ on:
       limite:
         description: 'Prueba: como mucho esta cantidad de archivos por máquina (0 = todos)'
         default: '0'
+      modo:
+        description: 'normal = pendientes; rehacer = volver a convertir los ya convertidos con el programa corregido'
+        type: choice
+        options: [normal, rehacer]
+        default: normal
 
 permissions:
   contents: write                # solo para el latido mensual (GitHub apaga lo programado sin actividad)
@@ -37,7 +42,7 @@ jobs:
       - name: Instalar OCR y LibreOffice
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation hunspell-es hunspell-en-us hunspell-fr > /dev/null
           pip install -q -r requirements.txt
       - name: Convertir
         env:
@@ -45,8 +50,9 @@ jobs:
           EDI_CLAVE: ${{ secrets.EDI_CLAVE }}
           PARTE: ${{ matrix.parte }}
           PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && '20' || '4' }}
-          MINUTOS: '320'
+          MINUTOS: '290'
           LIMITE: ${{ inputs.limite || '0' }}
+          MODO: ${{ inputs.modo || 'normal' }}
           OMP_THREAD_LIMIT: '1'
         run: python -m conversor.principal
 

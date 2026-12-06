@@ -91,7 +91,11 @@ def _canal(ls, W):
             return statistics.median([r['x1'] - r['x0'] for r in rs]) > .22 * W and statistics.median([len(r['ws']) for r in rs]) >= 4
         if not (corrido(izq) and corrido(der)):
             continue
-        hueco = min(r['x0'] for r in der) - max(r['x1'] for r in izq if r['y1'] > max(yi[0], yd[0]) and r['y0'] < min(yi[1], yd[1]))
+        # borde derecho de la columna izquierda, solo en el tramo en que las dos columnas están a la par
+        bordes = [r['x1'] for r in izq if r['y1'] > max(yi[0], yd[0]) and r['y0'] < min(yi[1], yd[1])]
+        if not bordes:
+            continue
+        hueco = min(r['x0'] for r in der) - max(bordes)
         if hueco < .6 * alto:
             continue
         nota = (cruzan, -min(len(izq), len(der)))

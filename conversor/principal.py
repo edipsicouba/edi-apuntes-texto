@@ -50,12 +50,29 @@ def uno(item):
             buzon.estado(id_, 'Error', detalle=f'no abre como PDF: {type(e).__name__}')
             return id_, 'Error', 0
         if tipo != 'escaneo':
-            buzon.estado(id_, 'Digital', paginas=paginas, detalle=f'{int(prop * 100)} % escaneado')
+            j = buzon.estado(id_, 'Digital', paginas=paginas, detalle=f'{int(prop * 100)} % escaneado')
+            if j.get('estado') == 'Convertido' and j.get('word'):
+                # era una versión en texto nuestra que había quedado mal anotada: el buzón la reconoce
+                # por su Word y la deja «Convertido»; acá solo se mide para «Control de calidad»
+                medir_de_nuevo(id_, j['word'], tmp)
+                return id_, 'Convertido', time.time() - t0
             return id_, 'Digital', time.time() - t0
         if paginas > MAX_PAGINAS:
             buzon.estado(id_, 'Grande', paginas=paginas, detalle=f'{paginas} páginas')
             return id_, 'Grande', 0
         return convertir_y_subir(item, pdf, paginas, tmp, t0)
+
+
+def medir_de_nuevo(id_, word, tmp):
+    """Mide con el semáforo el Word de un archivo que ya estaba convertido. No cambia el archivo."""
+    docx = os.path.join(tmp, 'actual.docx')
+    try:
+        if buzon.bajar_archivo(word, docx, b'PK'):
+            m = semaforo.medir(docx)
+            buzon.control(id_, ahora=m['color'], motivo_ahora=m['motivo'], raras=f"{m['desconocidas']:.1f}",
+                          hecho='ya estaba convertido: se midió de nuevo')
+    except Exception as e:
+        print(f'  sin medir: {id_} ({type(e).__name__})', flush=True)
 
 
 def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
@@ -75,7 +92,7 @@ def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
         antes = dict(antes=c, motivo_antes=mot, parecido=par if par is not None else '')
     if r['dificil']:
         buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle=r.get('motivo') or 'lectura floja')
-        buzon.control(id_, ahora='rojo', motivo_ahora=r.get('motivo') or 'lectura floja', accion='queda el escaneo', **antes, **datos)
+        buzon.control(id_, ahora='rojo', motivo_ahora=r.get('motivo') or 'lectura floja', hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
     texto.a_pdf(docx, tmp)
     salida = os.path.join(tmp, 'texto.pdf')
@@ -86,16 +103,16 @@ def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
     raras = f"{m['desconocidas']:.1f}" if viejo is None or not viejo[0] else f"{viejo[0]['desconocidas']:.1f} → {m['desconocidas']:.1f}"
     if m['color'] == 'rojo':
         buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle='semáforo: ' + m['motivo'])
-        buzon.control(id_, ahora='rojo', motivo_ahora=m['motivo'], raras=raras, accion='queda el escaneo', **antes, **datos)
+        buzon.control(id_, ahora='rojo', motivo_ahora=m['motivo'], raras=raras, hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
     j = buzon.subir(id_, salida, docx, paginas=paginas, confianza=r['confianza'], palabras=r['palabras'],
                     programa=PROGRAMA, semaforo=m['color'], motivo=m['motivo'])
     if j.get('pausa'):
         return id_, 'Pausa', time.time() - t0
     if j.get('estado') == 'Difícil':
-        buzon.control(id_, ahora='rojo', motivo_ahora='poco texto por página: casi todo imágenes', raras=raras, accion='queda el escaneo', **antes, **datos)
+        buzon.control(id_, ahora='rojo', motivo_ahora='poco texto por página: casi todo imágenes', raras=raras, hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
-    buzon.control(id_, ahora=m['color'], motivo_ahora=m['motivo'], raras=raras, accion='convertido con el programa corregido', **antes, **datos)
+    buzon.control(id_, ahora=m['color'], motivo_ahora=m['motivo'], raras=raras, hecho='convertido con el programa corregido', **antes, **datos)
     return id_, 'Convertido', time.time() - t0
 
 
@@ -113,7 +130,7 @@ def rehacer(item):
                 mv = None
         j = buzon.restaurar(id_, motivo='se vuelve a convertir con el programa corregido (6/12)')
         if not j.get('ok'):
-            buzon.control(id_, accion='sin rehacer: ' + str(j.get('error', ''))[:120])
+            buzon.control(id_, hecho='sin rehacer: ' + str(j.get('error', ''))[:120])
             return id_, 'SinRehacer', 0
         pdf = os.path.join(tmp, 'original.pdf')
         if not buzon.bajar(id_, pdf):

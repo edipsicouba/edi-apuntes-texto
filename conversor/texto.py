@@ -23,6 +23,10 @@ def recortar(ws, lado):
         while len(ws) > 1 and not palabra_ok(ws[-1]['t']) and ws[-1]['conf'] < (90 if lado else 70) and len(ws[-1]['t']) <= 7: ws = ws[:-1]
     return ws
 DPI = M.DPI
+_NO_XML = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]')
+def limpio(t):
+    # Word no acepta caracteres de control ni sustitutos sueltos (llegan en algunos PDF y, rara vez, del OCR)
+    return _NO_XML.sub('', t or '')
 
 def plano(p):
     # ilumina parejo sin endurecer: fondo blanco, tinta como está (entrada para el OCR y para las figuras)
@@ -110,8 +114,8 @@ def ocr(img):
     pal = []
     for l in r.stdout.splitlines()[1:]:
         c = l.split('\t')
-        if len(c) < 12 or c[0] != '5' or not c[11].strip(): continue
-        pal.append(dict(b=int(c[2]), p=int(c[3]), l=int(c[4]), x=int(c[6]), y=int(c[7]), w=int(c[8]), h=int(c[9]), conf=float(c[10]), t=c[11]))
+        if len(c) < 12 or c[0] != '5' or not limpio(c[11]).strip(): continue
+        pal.append(dict(b=int(c[2]), p=int(c[3]), l=int(c[4]), x=int(c[6]), y=int(c[7]), w=int(c[8]), h=int(c[9]), conf=float(c[10]), t=limpio(c[11])))
     return pal
 
 def renglones(pal, lado=None):
@@ -308,7 +312,7 @@ def pagina_digital(p):
             continue
         lineas, tams = [], []
         for l in b['lines']:
-            t = ''.join(sp['text'] for sp in l['spans']).strip()
+            t = limpio(''.join(sp['text'] for sp in l['spans'])).strip()
             if t: lineas.append(t); tams += [sp['size'] for sp in l['spans'] if sp['text'].strip()]
         if not lineas: continue
         txt = lineas[0]
@@ -384,7 +388,7 @@ def convertir(origen, destino_docx, titulo, paginas=None):
     pf = st.paragraph_format; pf.space_after = Pt(6); pf.line_spacing = 1.15
     enc = sec.header.paragraphs[0]; enc.text = 'Apuntes digitales · EDI Psicología UBA'
     enc.runs[0].font.size = Pt(8); enc.runs[0].font.color.rgb = RGBColor(0xFF, 0x66, 0x00)
-    t = doc.add_paragraph(); r = t.add_run(titulo); r.bold = True; r.font.size = Pt(16)
+    t = doc.add_paragraph(); r = t.add_run(limpio(titulo)); r.bold = True; r.font.size = Pt(16)
     av = doc.add_paragraph(); r = av.add_run('Versión en texto hecha a partir del escaneo. Los números entre corchetes indican dónde empieza cada página del original, para citar. Puede haber errores de reconocimiento: ante una duda, mirá el escaneo original.')
     r.italic = True; r.font.size = Pt(9); r.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
     ultimo = None; notas = []

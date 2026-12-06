@@ -39,7 +39,7 @@ def pendientes(modo='normal'):
 
 
 def estado(id_, estado_, **extra):
-    return _pedir(dict({'accion': 'estado', 'id': id_, 'estado': estado_}, **extra))
+    return _pedir(dict(extra, accion='estado', id=id_, estado=estado_))
 
 
 def subir(id_, pdf, docx, **extra):
@@ -47,7 +47,7 @@ def subir(id_, pdf, docx, **extra):
         p = base64.b64encode(f.read()).decode()
     with open(docx, 'rb') as f:
         w = base64.b64encode(f.read()).decode()
-    return _pedir(dict({'accion': 'subir', 'id': id_, 'pdf': p, 'docx': w}, **extra))
+    return _pedir(dict(extra, accion='subir', id=id_, pdf=p, docx=w))
 
 
 def restaurar(id_, motivo=''):
@@ -57,9 +57,18 @@ def restaurar(id_, motivo=''):
     return r.json() if r.status_code == 200 else {'ok': False, 'error': f'HTTP {r.status_code}'}
 
 
-def control(id_, **datos):
-    """Anota el semáforo en la hoja «Control de calidad»."""
-    return _pedir(dict({'accion': 'control', 'id': id_}, **datos))
+def control(id_, hecho='', **datos):
+    """Anota el semáforo en la hoja «Control de calidad». «hecho» va a la columna «Qué se hizo».
+
+    Es solo un registro: si falla, el archivo queda como ya quedó y no se marca error.
+    (Hasta el 6/12 esto se mandaba como «accion», que pisaba la acción del pedido: el buzón
+    respondía «acción desconocida» y el archivo, ya convertido, quedaba anotado como error.)"""
+    try:
+        _pedir(dict(datos, hecho=hecho, accion='control', id=id_), intentos=2)
+        return True
+    except Exception as e:
+        print(f'  control sin anotar: {id_} ({type(e).__name__})', flush=True)
+        return False
 
 
 def bajar_archivo(id_, destino, magia):

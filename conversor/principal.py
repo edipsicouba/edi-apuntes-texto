@@ -90,29 +90,39 @@ def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
             par = None
         c, mot = semaforo.color_antes(mv, r, par)
         antes = dict(antes=c, motivo_antes=mot, parecido=par if par is not None else '')
-    if r['dificil']:
+    if r['dificil'] and not r.get('blando'):
         buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle=r.get('motivo') or 'lectura floja')
         buzon.control(id_, ahora='rojo', motivo_ahora=r.get('motivo') or 'lectura floja', hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
+    m = semaforo.medir(docx, paginas)
+    raras = f"{m['desconocidas']:.1f}" if viejo is None or not viejo[0] else f"{viejo[0]['desconocidas']:.1f} → {m['desconocidas']:.1f}"
+    nota = ''
+    if r['dificil']:
+        # subrayados o algunas páginas flojas: pasa solo si el texto salió verde
+        if m['color'] != 'verde':
+            motivo = r['motivo'] + '; ' + (m['motivo'] or 'semáforo ' + m['color'])
+            buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle=motivo)
+            buzon.control(id_, ahora='rojo', motivo_ahora=motivo, raras=raras, hecho='queda el escaneo', **antes, **datos)
+            return id_, 'Difícil', time.time() - t0
+        nota = r['motivo'] + ', pero el texto salió bien'
     texto.a_pdf(docx, tmp)
     salida = os.path.join(tmp, 'texto.pdf')
     if not os.path.exists(salida):
         buzon.estado(id_, 'Error', detalle='no se pudo armar el PDF')
         return id_, 'Error', 0
-    m = semaforo.medir(docx, paginas)
-    raras = f"{m['desconocidas']:.1f}" if viejo is None or not viejo[0] else f"{viejo[0]['desconocidas']:.1f} → {m['desconocidas']:.1f}"
     if m['color'] == 'rojo':
         buzon.estado(id_, 'Difícil', paginas=paginas, confianza=r['confianza'], detalle='semáforo: ' + m['motivo'])
         buzon.control(id_, ahora='rojo', motivo_ahora=m['motivo'], raras=raras, hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
     j = buzon.subir(id_, salida, docx, paginas=paginas, confianza=r['confianza'], palabras=r['palabras'],
-                    programa=PROGRAMA, semaforo=m['color'], motivo=m['motivo'])
+                    programa=PROGRAMA, semaforo=m['color'], motivo=m['motivo'] or nota)
     if j.get('pausa'):
         return id_, 'Pausa', time.time() - t0
     if j.get('estado') == 'Difícil':
         buzon.control(id_, ahora='rojo', motivo_ahora='poco texto por página: casi todo imágenes', raras=raras, hecho='queda el escaneo', **antes, **datos)
         return id_, 'Difícil', time.time() - t0
-    buzon.control(id_, ahora=m['color'], motivo_ahora=m['motivo'], raras=raras, hecho='convertido con el programa corregido', **antes, **datos)
+    buzon.control(id_, ahora=m['color'], motivo_ahora='; '.join(x for x in (m['motivo'], nota) if x), raras=raras,
+                  hecho='convertido con el programa corregido', **antes, **datos)
     return id_, 'Convertido', time.time() - t0
 
 

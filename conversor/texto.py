@@ -448,12 +448,16 @@ def convertir(origen, destino_docx, titulo, paginas=None):
     conf = sum(hj['conf'] * hj['palabras'] for hj in ocr) / max(1, sum(hj['palabras'] for hj in ocr)) if ocr else 100
     flojas = sum(1 for hj in ocr if hj['conf'] < 85) / max(1, len(ocr))
     subr = diag['paginas_subrayadas'] / max(1, diag['paginas_escaneadas'])
-    motivo = ''
-    if bool(ocr) and (conf < 88 or flojas > .25): motivo = f'lectura floja: {int(flojas * 100)} % de páginas flojas'
-    elif subr >= .35: motivo = f'subrayados o marcas a mano en {int(subr * 100)} % de las páginas'
+    # «blando»: algunas páginas flojas (con buena confianza general) o subrayados. No alcanza para dejar el escaneo:
+    # decide el semáforo (si el texto sale verde, se sube). Confianza general < 88 sí deja el escaneo.
+    motivo, blando = '', False
+    if bool(ocr) and (conf < 88 or flojas > .25):
+        motivo, blando = f'lectura floja: {int(flojas * 100)} % de páginas flojas', conf >= 88
+    elif subr >= .35:
+        motivo, blando = f'subrayados o marcas a mano en {int(subr * 100)} % de las páginas', True
     return dict(paginas_original=len(d), paginas_libro=g + 1, confianza=round(conf, 1), palabras=sum(hj['palabras'] for hj in hojas),
                 numeradas=sum(1 for x in gnums if x is not None), flojas=round(flojas, 2),
-                dificil=bool(motivo), motivo=motivo, **diag)
+                dificil=bool(motivo), blando=blando, motivo=motivo, **diag)
 
 def a_pdf(docx, carpeta):
     # perfil propio de LibreOffice por proceso: varios a la vez no se pisan

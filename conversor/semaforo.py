@@ -15,7 +15,9 @@ import re
 import unicodedata
 from collections import Counter
 
-PALABRA = re.compile(r"[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+(?:-[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+)*")
+# letras del castellano y del francés (sin las francesas, «symptômes» se partía en «sympt» + «mes»)
+LETRAS = "A-Za-zÁÉÍÓÚÜÑáéíóúüñÀÂÇÈÊËÎÏÔÙÛŸŒÆàâçèêëîïôùûÿœæ"
+PALABRA = re.compile(rf"[{LETRAS}]+(?:-[{LETRAS}]+)*")
 RARO = re.compile(r"[A-Za-zÁ-ú][0-9]|[0-9][A-Za-zÁ-ú]|[^\w\s.,;:¿?¡!()«»\"'“”‘’\-–—/%°\[\]·…*+=<>&@#]")
 MARCA = re.compile(r'\[(?:\d+|·)\]')
 CABECERA = 'Apuntes digitales · EDI Psicología UBA'
@@ -101,7 +103,7 @@ def medir(ruta, hojas=None):
     # párrafos ilegibles: más del 30 % de sus palabras en minúscula no existen (o son restos de una o dos letras)
     medidos = ilegibles = 0
     for t in pars:
-        mm = [w for w in re.findall(r'[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]+', MARCA.sub(' ', t)) if w.islower()]
+        mm = [w for w in re.findall(rf'[{LETRAS}]+', MARCA.sub(' ', t)) if w.islower()]
         if len(mm) < 12:
             continue
         medidos += 1

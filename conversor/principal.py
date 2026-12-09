@@ -14,6 +14,7 @@ Desde el 6/12/2026 nada se reemplaza sin pasar el semáforo (semaforo.py); el re
 """
 import concurrent.futures as cf
 import hashlib
+import json
 import os
 import sys
 import tempfile
@@ -21,6 +22,13 @@ import time
 import traceback
 
 from . import buzon, clasificar, semaforo, texto
+
+# Textos que no están en castellano: ID del PDF del EDI → idioma de tesseract (por ahora, Francés de PS-839).
+try:
+    with open(os.path.join(os.path.dirname(__file__), 'idiomas.json'), encoding='utf-8') as _f:
+        IDIOMAS = json.load(_f)
+except (OSError, ValueError):
+    IDIOMAS = {}
 
 PARTES = int(os.environ.get('PARTES', '1'))
 PARTE = int(os.environ.get('PARTE', '0'))
@@ -79,7 +87,7 @@ def convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=None):
     """Convierte, mide con el semáforo y reemplaza solo si no sale rojo. Anota todo en «Control de calidad»."""
     id_ = item['id']
     docx = os.path.join(tmp, 'texto.docx')
-    r = texto.convertir(pdf, docx, item.get('titulo') or 'Texto')
+    r = texto.convertir(pdf, docx, item.get('titulo') or 'Texto', idioma=IDIOMAS.get(id_, 'spa'))
     datos = dict(columnas=r.get('paginas_columnas', 0), imagenes=r.get('paginas_imagen', 0), subrayadas=r.get('paginas_subrayadas', 0))
     antes = {}
     if viejo is not None:

@@ -12,9 +12,16 @@ from docx.oxml.ns import qn
 pymupdf.TOOLS.mupdf_display_errors(False)
 from spellchecker import SpellChecker
 DIC = SpellChecker(language='es').word_frequency
+# Idioma del OCR: «spa» salvo los textos en francés (lista en idiomas.json), que van con «spa+fra».
+# Se fija en cada convertir(); cada proceso convierte un archivo por vez, así que no se pisa entre archivos.
+IDIOMA = 'spa'
+_DIC_FR = None
+def _en_dic(w):
+    if w in DIC or (len(w) > 3 and w[:-1] in DIC): return True
+    return _DIC_FR is not None and (w in _DIC_FR or (len(w) > 3 and w[:-1] in _DIC_FR))
 def palabra_ok(t):
-    w = re.sub(r'^[^\wáéíóúñü]+|[^\wáéíóúñü]+$', '', t.lower())
-    return not w or any(c.isdigit() for c in w) or w in DIC or (len(w) > 3 and w[:-1] in DIC)
+    w = re.sub(r'^[^\wáéíóúñüàâçèêëîïôùûœæ]+|[^\wáéíóúñüàâçèêëîïôùûœæ]+$', '', t.lower())
+    return not w or any(c.isdigit() for c in w) or _en_dic(w)
 def recortar(ws, lado):
     # saca palabras sueltas sin sentido en la punta del renglón que da al lomo (sombra leída como letras)
     if lado in ('der', None):
@@ -110,7 +117,7 @@ def hojas_de(imgs, b, x, diag=None):
 def ocr(img):
     with tempfile.TemporaryDirectory() as tmp:
         f = os.path.join(tmp, 'p.png'); cv2.imwrite(f, img)
-        r = subprocess.run(['tesseract', f, '-', '-l', 'spa', '--psm', '3', '--dpi', str(DPI), 'tsv'], capture_output=True, text=True)
+        r = subprocess.run(['tesseract', f, '-', '-l', IDIOMA, '--psm', '3', '--dpi', str(DPI), 'tsv'], capture_output=True, text=True)
     pal = []
     for l in r.stdout.splitlines()[1:]:
         c = l.split('\t')
@@ -334,7 +341,10 @@ def pagina_digital(p):
         elems.append(dict(tipo=tipo, txt=b['txt']))
     return dict(num=num, elems=elems, conf=100, palabras=sum(len(b['txt'].split()) for b in textos), digital=True)
 
-def convertir(origen, destino_docx, titulo, paginas=None):
+def convertir(origen, destino_docx, titulo, paginas=None, idioma='spa'):
+    global IDIOMA, _DIC_FR
+    IDIOMA = idioma or 'spa'
+    if 'fra' in IDIOMA and _DIC_FR is None: _DIC_FR = SpellChecker(language='fr').word_frequency
     d = pymupdf.open(origen)
     hojas = []
     diag = dict(paginas_columnas=0, paginas_imagen=0, dobles_descartadas=0, paginas_subrayadas=0, paginas_escaneadas=0)

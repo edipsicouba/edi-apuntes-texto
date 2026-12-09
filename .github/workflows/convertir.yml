@@ -42,7 +42,7 @@ jobs:
       - name: Instalar OCR y LibreOffice
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation hunspell-es hunspell-en-us hunspell-fr > /dev/null
+          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-fra tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation hunspell-es hunspell-en-us hunspell-fr > /dev/null
           pip install -q -r requirements.txt
       - name: Convertir
         env:

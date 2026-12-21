@@ -18,7 +18,7 @@ on:
         options: [normal, rehacer, escaneo]
         default: normal
       claves:
-        description: 'Solo estas cátedras, separadas por coma (por ejemplo PS-798,PS-719). Vacío = todas'
+        description: 'Para el escaneo mejorado: cátedras separadas por coma (por ejemplo PS-798,PS-719), o TODAS'
         default: ''
 
 permissions:

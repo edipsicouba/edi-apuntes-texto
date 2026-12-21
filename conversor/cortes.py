@@ -1,8 +1,7 @@
 """Revisa, en un escaneo mejorado ya publicado, cómo quedaron cortadas las hojas dobles. No cambia nada.
 
 La página publicada muestra media hoja, pero adentro del PDF está la imagen de la hoja entera: de ahí se saca por dónde
-se cortó. Avisa si el corte pisa letras, si quedó lejos del lomo del libro con letras de por medio o si una hoja con dos
-páginas quedó sin separar. Son avisos para volver a pasar el programa por ese texto, no una prueba de que esté mal."""
+se cortó. Avisa si el corte parte renglones lejos del lomo o si una hoja con dos páginas quedó sin separar. Son avisos para volver a pasar el programa por ese texto, no una prueba de que esté mal."""
 import math
 import re
 
@@ -62,13 +61,23 @@ def _lomo(g):
     return r
 
 
-def _letras_entre(g, a, b):
-    """Cuántas letras enteras hay entre dos columnas."""
-    a, b = sorted((int(a), int(b)))
+def _renglones_partidos(g, x):
+    """Cuántos renglones siguen de un lado al otro del corte: en un lomo hay aire entre las dos páginas."""
     h, w = g.shape
+    a, b = max(0, int(x - .03 * w)), min(w, int(x + .03 * w))
     n, _, st, _ = cv2.connectedComponentsWithStats((g[:, a:b] < 128).astype(np.uint8), connectivity=8)
-    x0, an, al, ar = st[1:, 0], st[1:, 2], st[1:, 3], st[1:, 4]
-    return int(((x0 > 1) & (x0 + an < b - a - 1) & (al > h * .005) & (al < h * .03) & (an > w * .0015) & (an < w * .03) & (ar > .15 * al * an) & (ar < .8 * al * an)).sum())
+    x0, y0, an, al, ar = (st[1:, k] for k in range(5))
+    letra = (al > h * .005) & (al < h * .03) & (an > w * .0015) & (an < w * .03) & (ar > .15 * al * an) & (ar < .8 * al * an)
+    izq, der = {}, {}
+    for c, y, m, t in zip(x0[letra] + a, y0[letra], an[letra], al[letra]):
+        r = int((y + t / 2) / (.012 * h))
+        if c + m <= x + 2:
+            izq[r] = min(izq.get(r, w), x - (c + m))
+        elif c >= x - 2:
+            der[r] = min(der.get(r, w), c - x)
+        else:
+            izq[r] = der[r] = 0
+    return sum(1 for r in izq if r in der and izq[r] + der[r] < .012 * w)
 
 
 def revisar(d):
@@ -91,22 +100,19 @@ def revisar(d):
         corte = partes[0][2] if partes[0][1] < .05 else partes[0][1]          # el borde de adentro
         if not .2 < corte < .8:
             continue
-        cortes.append((pags, corte, c))
-        z, a = escaneo._letras_cerca(g, int(round(corte * g.shape[1])))
-        pisa = int(z[min(len(z) - 1, max(0, int(round(corte * g.shape[1])) - a))])
-        if pisa >= 4:
-            malos.append((pags, f'pisa {pisa} letras'))
-    if len(cortes) >= 4:
-        medio = float(np.median([x for _, x, _ in cortes]))
-        for pags, x, c in cortes:
-            if abs(x - medio) > .05:
-                g = _imagen(d, *c)
-                n = _letras_entre(g, x * g.shape[1], medio * g.shape[1])
-                if n >= 15:
-                    malos.append((pags, f'lejos del lomo, con {n} letras de por medio'))
+        cortes.append((pags, corte, _renglones_partidos(g, corte * g.shape[1])))
+    if cortes:
+        medio = float(np.median([t[1] for t in cortes]))
+        for pags, x, partidos in cortes:
+            if partidos >= 3 and (len(cortes) < 4 or abs(x - medio) > .05):
+                malos.append((pags, f'cortada sobre el texto ({partidos} renglones)'))
     con = [p for p, r in enteras if r[0] is not None and r[1]]
     if con and len(con) + len(cortes) >= .25 * (len(enteras) + len(cortes)):
         malos += [(p, 'dos páginas en una hoja') for p in con]
+        con = []
+    sin = [p for p, r in enteras if r[0] is None or not r[1]] + con
+    if len(sin) >= 3:
+        malos += [(p, 'apaisada sin lomo a la vista') for p in sin]
     return malos
 
 
@@ -114,6 +120,6 @@ def resumen(malos):
     """Una línea para «Avisos»."""
     grupos = {}
     for pags, que in malos:
-        k = 'pisa letras' if que.startswith('pisa') else 'lejos del lomo' if que.startswith('lejos') else que
+        k = 'cortadas sobre el texto' if que.startswith('cortada') else que
         grupos.setdefault(k, []).append('-'.join(str(x) for x in pags))
     return '; '.join(f'cortes: {len(v)} {k} (págs. {", ".join(v[:12])}{"…" if len(v) > 12 else ""})' for k, v in grupos.items())

@@ -16,6 +16,10 @@ MODO «escaneo» (programa 3, desde el 21/12/2026): en vez de volver a tipear el
 (escaneo.py) a partir del original —la versión escaneada guardada en el historial, si el texto ya se había
 convertido— y lo pone en el Drive del EDI y en el Drive público (el que lee la web), con el mismo ID en los dos.
 CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano), o TODAS; hace falta en modo escaneo.
+
+MODO «control» (21/12/2026): no cambia ningún archivo. Baja cada texto visible de esas cátedras del Drive público y
+anota en la pestaña «Control de textos» si abre, si está publicado, si se lee, si está completo y si es lo que dice
+el título (control.py). Los que quedan «Para revisar» llevan una hoja de contacto.
 """
 import concurrent.futures as cf
 import hashlib
@@ -26,7 +30,7 @@ import tempfile
 import time
 import traceback
 
-from . import buzon, clasificar, escaneo, semaforo, texto
+from . import buzon, clasificar, control, escaneo, semaforo, texto
 
 # Textos que no están en castellano: ID del PDF del EDI → idioma de tesseract (por ahora, Francés de PS-839).
 try:
@@ -218,6 +222,42 @@ def escanear(item):
         return id_, 'Mejorado' if j.get('publicado') else 'MejoradoSinPublicar', time.time() - t0
 
 
+def revisar(item):
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            return control.revisar(item, tmp)
+        except Exception as e:
+            traceback.print_exc()
+            return {'Archivo EDI (ID)': item['id'], 'Archivo público (ID)': item.get('gemelo', ''), 'Clave': item.get('clave', ''),
+                    'Título': item.get('titulo', ''), 'Tipo': item.get('tipo', ''), 'Resultado': 'Para revisar',
+                    'Motivos': f'el control falló ({type(e).__name__})'}
+
+
+def controlar(limite):
+    lista = buzon.lista_control(CLAVES, PARTE, PARTES)
+    if LIMITE:
+        lista = lista[:LIMITE]
+    print(f'Modo control ({", ".join(CLAVES)}). Parte {PARTE + 1} de {PARTES}: {len(lista)} textos, {TRABAJOS} a la vez', flush=True)
+    cuenta, filas = {}, []
+    with cf.ProcessPoolExecutor(max_workers=TRABAJOS) as ex:
+        futuros = {ex.submit(revisar, x): x for x in lista}
+        for f in cf.as_completed(futuros):
+            fila = f.result()
+            cuenta[fila['Resultado']] = cuenta.get(fila['Resultado'], 0) + 1
+            print(f'{fila["Resultado"]:12} {fila["Archivo EDI (ID)"]} {fila.get("Motivos", "")}', flush=True)
+            filas.append(fila)
+            if len(filas) >= 20:
+                buzon.anotar_control(filas)
+                filas = []
+            if time.time() > limite:
+                print('Se acabó el tiempo: lo que falta queda para otra corrida.', flush=True)
+                for g in futuros:
+                    g.cancel()
+                break
+    buzon.anotar_control(filas)
+    print('Resumen:', ', '.join(f'{k}: {v}' for k, v in sorted(cuenta.items())) or 'nada para controlar', flush=True)
+
+
 def seguro(item):
     if MODO == 'escaneo':
         try:
@@ -243,9 +283,11 @@ def seguro(item):
 
 def main():
     limite = time.time() + MINUTOS * 60
-    if MODO == 'escaneo' and not CLAVES:
-        print('Modo escaneo: falta elegir las cátedras (claves), por ejemplo PS-798,PS-719, o TODAS.', flush=True)
+    if MODO in ('escaneo', 'control') and not CLAVES:
+        print(f'Modo {MODO}: falta elegir las cátedras (claves), por ejemplo PS-798,PS-719, o TODAS.', flush=True)
         return
+    if MODO == 'control':
+        return controlar(limite)
     lista = buzon.pendientes(MODO, CLAVES) if MODO == 'escaneo' else buzon.pendientes(MODO)
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido

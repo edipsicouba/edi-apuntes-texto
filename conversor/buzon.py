@@ -194,3 +194,32 @@ def subir_escaneo(id_, ruta, **extra):
     if not hecho_a:
         return {'ok': False, 'error': 'no se pudo reemplazar en el Drive del EDI'}
     return _pedir(dict(extra, accion='escaneado', id=id_, md5=md5, publicado=bool(hecho_b), gemelo=j.get('gemelo', '')))
+
+
+# ---------------------------------------------------------------- control de los textos publicados (21/12/2026)
+def lista_control(claves, parte=0, partes=1, cuantos=120):
+    """Textos visibles de esas cátedras que le tocan a esta máquina, con los datos de los dos Drives."""
+    out, desde = [], 0
+    while True:
+        j = _pedir({'accion': 'listaControl', 'claves': list(claves), 'parte': parte, 'partes': partes,
+                    'desde': desde, 'cuantos': cuantos})
+        out += j.get('lista') or []
+        if j.get('siguiente') is None:
+            return out
+        desde = j['siguiente']
+
+
+def anotar_control(filas):
+    """Escribe las filas en la pestaña «Control de textos» (una por texto; si ya estaba, la pisa)."""
+    if filas:
+        _pedir({'accion': 'anotarControl', 'filas': filas})
+
+
+def subir_hoja(nombre, ruta):
+    """Guarda la hoja de contacto en el Drive del EDI y devuelve su enlace ('' si no se pudo)."""
+    with open(ruta, 'rb') as f:
+        datos = base64.b64encode(f.read()).decode()
+    try:
+        return _pedir({'accion': 'subirHoja', 'nombre': nombre, 'imagen': datos}, intentos=2).get('url', '')
+    except Exception:
+        return ''

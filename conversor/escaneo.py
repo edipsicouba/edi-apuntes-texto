@@ -29,6 +29,11 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
+try:
+    from . import semaforo
+except ImportError:                                   # pruebas: escaneo.py importado suelto
+    import semaforo
+
 pymupdf.TOOLS.mupdf_display_errors(False)
 DPI = 300
 PROGRAMA = 3
@@ -55,7 +60,7 @@ def _cuartos(pg, xref):
     if abs(((tot - q * 90 + 180) % 360) - 180) > 8:                            # no es un cuarto de vuelta
         return None
     c = pg.cropbox
-    if caja_.width < c.width * .9 or caja_.height < c.height * .9:
+    if (caja_ & c).get_area() < .5 * c.get_area():                            # una figura chica, no la hoja
         return None
     return {0: 0, 1: 3, 2: 2, 3: 1}[q], (math.hypot(m.a, m.b), math.hypot(m.c, m.d)), caja_
 
@@ -102,6 +107,30 @@ def _decodificar(d, xref):
         return None
 
 
+MARCAS = ('fill-text', 'stroke-text', 'fill-path', 'stroke-path', 'fill-image', 'fill-imgmask', 'fill-shade')
+
+
+def _tapada(pg):
+    """¿Se ve algo más que la imagen? Algo dibujado después, encima (un cuadro blanco que tapa, un subrayado, texto),
+    o antes pero fuera de la imagen y que no sea blanco. Entonces la hoja no se muestra con la imagen sola."""
+    log = pg.get_bboxlog()
+    k = next((i for i, (t, _) in enumerate(log) if t in ('fill-image', 'fill-imgmask')), None)
+    if k is None:
+        return True
+    R = pymupdf.Rect(log[k][1])
+    minimo = .0005 * max(1.0, pg.rect.get_area())
+    for t, r in log[k + 1:]:
+        if t in MARCAS and (pymupdf.Rect(r) & pg.rect).get_area() > minimo:
+            return True
+    for x in pg.get_drawings():
+        if x['rect'] in R or (x['rect'] & pg.rect).get_area() <= minimo:
+            continue
+        blanco = x.get('fill') is not None and min(x['fill']) > .97 and x.get('color') is None
+        if not blanco:
+            return True
+    return False
+
+
 def hoja(d, i):
     """La hoja i como imagen en grises a 300 ppp (0 = tinta), tal como se ve, y cómo se va a mostrar:
       'directa'  la imagen original de la hoja, sin recomprimir (y sin la capa de OCR vieja que tuviera);
@@ -110,7 +139,7 @@ def hoja(d, i):
     pg = d[i]
     ims = pg.get_images(full=True)
     vis, inv = _letras(pg)
-    if len(ims) == 1 and not ims[0][1] and vis <= 40:
+    if len(ims) == 1 and not ims[0][1] and vis <= 40 and not _tapada(pg):
         try:
             xref = ims[0][0]
             q = _cuartos(pg, xref)
@@ -155,10 +184,9 @@ def hoja(d, i):
             pass
     pix = pg.get_pixmap(dpi=DPI, colorspace=pymupdf.csGRAY)
     g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
-    if g.mean() < 110:
-        g = 255 - g
+    oscura = bool(g.mean() < 110)                                              # una tapa con foto, un fondo negro
     bn = float(((g < 40) | (g > 215)).mean()) > .97
-    return dict(img=np.where(g < 128, 0, 255).astype(np.uint8) if bn else g, bn=bn, directa=None,
+    return dict(img=np.where(g < 128, 0, 255).astype(np.uint8) if bn else g, bn=bn, directa=None, oscura=oscura,
                 modo='dibujada' if inv > 40 else 'forma', pts=(pg.rect.width, pg.rect.height))
 
 
@@ -180,9 +208,38 @@ def _osd(g, dpi, tmp):
     return (int(m.group(1)) if m else 0), (float(c.group(1)) if c else 0.0)
 
 
+def palabras_reales(g, dpi, tmp):
+    """Cuántas palabras del diccionario lee Tesseract en la imagen. Una hoja al revés o de costado da casi ninguna."""
+    f = os.path.join(tmp, f'pal_{os.getpid()}_{id(g)}_{dpi}.png')
+    cv2.imwrite(f, g)
+    try:
+        r = subprocess.run(['tesseract', f, '-', '--psm', '3', '--dpi', str(dpi), '-l', 'spa'],
+                           capture_output=True, text=True, timeout=240)
+        texto = r.stdout
+    except subprocess.TimeoutExpired:
+        texto = ''
+    finally:
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    dic = semaforo.diccionario()
+    return sum(1 for w in re.findall(r'[a-záéíóúüñ]{4,}', texto) if dic.existe(w))
+
+
+def se_lee_mejor(g, rot, dpi, tmp):
+    """¿La hoja dada vuelta se lee claramente mejor que como está? Sirve para el «al revés» (180°): con algunas
+    tipografías la orientación de Tesseract dice, muy segura, que una hoja derecha está al revés. (Para 90° y 270°
+    no sirve: Tesseract lee igual los renglones de costado; ahí la orientación es confiable.)"""
+    a = palabras_reales(g, dpi, tmp)
+    b = palabras_reales(np.ascontiguousarray(np.rot90(g, CUARTOS[rot])), dpi, tmp)
+    return b >= max(8, 1.5 * a)
+
+
 def orientacion(g, tmp):
     """Grados (sentido horario) que hay que girar la hoja para que el texto quede al derecho: 0, 90, 180 o 270.
-    Solo se gira con mucha seguridad: dos lecturas (a 150 y a 300 ppp) tienen que coincidir."""
+    Solo se gira con mucha seguridad: dos lecturas de orientación (a 150 y a 300 ppp) tienen que coincidir y,
+    si dice «al revés», además la hoja dada vuelta se tiene que leer mejor (más palabras que existen)."""
     if (g < 128).mean() < .004:
         return 0
     chica = cv2.resize(g, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
@@ -190,7 +247,11 @@ def orientacion(g, tmp):
     if rot not in (90, 180, 270) or conf < (6 if rot == 180 else 4):
         return 0
     rot2, conf2 = _osd(g, DPI, tmp)
-    return rot if rot2 == rot and conf2 >= 2.5 else 0
+    if rot2 != rot or conf2 < 2.5:
+        return 0
+    if rot == 180 and not se_lee_mejor(chica, rot, DPI // 2, tmp):
+        return 0
+    return rot
 
 
 CUARTOS = {0: 0, 90: 3, 180: 2, 270: 1}       # giro horario en grados -> cuartos de vuelta de np.rot90
@@ -406,10 +467,13 @@ def medir(origen, tmp, hilos=HILOS):
         for xa, xb in cortes:
             num += 1                                                          # número de página antes de quitar blancas
             p = np.ascontiguousarray(g[:, xa:xb])
-            a = angulo(p)
-            p = girar(p, a, h['bn'])
-            c = caja(p)
-            if c is None or en_blanco(p):
+            if h.get('oscura'):                                                # tapa: entera, sin enderezar
+                a, c = 0.0, (0, 0, p.shape[1], p.shape[0])
+            else:
+                a = angulo(p)
+                p = girar(p, a, h['bn'])
+                c = caja(p)
+            if c is None or (not h.get('oscura') and en_blanco(p)):
                 inf['en_blanco'].append(num)
                 continue
             if a:
@@ -561,8 +625,6 @@ def _dibujada(src, p, base, calidad):
     pg = src[p['hoja']]
     pix = pg.get_pixmap(dpi=DPI, colorspace=pymupdf.csRGB)
     im = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
-    if im.mean() < 110:
-        im = 255 - im
     if p['rot']:
         im = np.rot90(im, CUARTOS[p['rot']])
     im = girar(np.ascontiguousarray(im[:, p['xa']:p['xb']]), p['ang'], False)
@@ -672,6 +734,11 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
         a -= a.mean()
         b -= b.mean()
         s = float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+        tinta = float((m < 160).mean())
+        if tinta < .003:                                 # casi en blanco: no hay nada que comparar
+            continue
+        if tinta < .02:                                  # muy poca tinta: el parecido es inestable, más tolerancia
+            s = min(1.0, s + .25)
         if s < peor[0]:
             peor = (round(s, 3), k + 1)
     paso = max(1, len(minis) // muestra_osd)
@@ -684,10 +751,30 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
             continue
         vistas += 1
         rot, conf = _osd(g, 150, tmp)
-        if rot and conf >= 5:
+        if rot and conf >= 5 and (rot != 180 or se_lee_mejor(g, rot, 150, tmp)):
             giradas.append(k + 1)
     d.close()
     return peor, giradas
+
+
+def _sin_anotaciones(origen, tmp):
+    """Si alguna hoja tiene anotaciones (trazos, cuadros que tapan, notas), pasan a ser parte de la hoja: así el
+    escaneo mejorado muestra lo mismo que el original, y no lo que las anotaciones tapan."""
+    try:
+        d = pymupdf.open(origen)
+    except Exception:
+        return origen
+    try:
+        if d.needs_pass or not any(pg.first_annot or pg.first_widget for pg in d):
+            return origen
+        d.bake(annots=True, widgets=True)
+        ruta = os.path.join(tmp, 'con_anotaciones.pdf')
+        d.save(ruta, garbage=1, deflate=True)
+        return ruta
+    except Exception:
+        return origen
+    finally:
+        d.close()
 
 
 def mejorar(origen, destino, idioma='spa', titulo='', autor='', hilos=HILOS):
@@ -695,14 +782,15 @@ def mejorar(origen, destino, idioma='spa', titulo='', autor='', hilos=HILOS):
     nuevo no se tiene que usar."""
     t0 = time.time()
     with tempfile.TemporaryDirectory() as tmp:
-        pags, inf = medir(origen, tmp, hilos)
+        fuente = _sin_anotaciones(origen, tmp)
+        pags, inf = medir(fuente, tmp, hilos)
         if not pags:
             return dict(inf, problema='todas las páginas parecen en blanco')
         lienzo(pags)
-        palabras, minis = armar(origen, pags, destino, tmp, idioma, titulo, autor, hilos)
+        palabras, minis = armar(fuente, pags, destino, tmp, idioma, titulo, autor, hilos)
         antes, despues = os.path.getsize(origen), os.path.getsize(destino)
         if inf['dibujadas'] and despues > 1.6 * antes and despues > 3 << 20:   # lo dibujado pesa de más: más comprimido
-            palabras, minis = armar(origen, pags, destino, tmp, idioma, titulo, autor, hilos, calidad=50)
+            palabras, minis = armar(fuente, pags, destino, tmp, idioma, titulo, autor, hilos, calidad=50)
             despues = os.path.getsize(destino)
         peor, giradas = comprobar(destino, minis, tmp)
     problema = ''

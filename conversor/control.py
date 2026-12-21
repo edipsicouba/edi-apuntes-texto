@@ -3,11 +3,13 @@
 Por cada texto visible de las cátedras pedidas se baja el archivo del Drive público (como lo baja la web) y se mira:
   1. Abre: está en el Drive público, el enlace lo entrega y, si es PDF, es válido y tiene páginas.
   2. Publicado: el archivo público es igual al del Drive del EDI.
-  3. Se lee: un escaneo tiene buscador (capa de texto) y ninguna página de muestra quedó girada; un PDF digital no
-     tiene demasiadas palabras que no existen.
+  3. Se lee: un escaneo tiene buscador (capa de texto) y ninguna página de muestra quedó girada; un PDF digital tiene
+     texto para buscar y no es basura (más de 20 % de palabras que no existen; de 8 a 20 % va como aviso: nombres,
+     citas en otros idiomas y cortes de palabra suben ese número en textos normales).
   4. Completo: si el título dice «pp. 85-143», tiene por lo menos tres cuartas partes de esas páginas.
-  5. Es lo que dice el título: en las primeras páginas aparece alguna palabra del título.
-Lo que no lo manda a revisar va como aviso (más de 20 MB, páginas escaneadas sueltas sin buscador).
+  5. Es lo que dice el título: en las primeras páginas aparece alguna palabra del título (solo aviso: en los capítulos
+     no suele estar el nombre del autor ni del libro).
+Lo que no lo manda a revisar va como aviso (más de 20 MB, páginas escaneadas sueltas sin buscador, título).
 Los que quedan «Para revisar» llevan una hoja de contacto (las primeras páginas en miniatura) en el Drive del EDI.
 En los registros de GitHub (públicos) no se escribe texto de los apuntes: solo ID, números y motivos.
 """
@@ -27,7 +29,8 @@ VACIAS = set('''desde entre sobre hacia hasta contra durante mediante segun text
 parte tomo volumen edicion articulo seleccion unidad modulo programa catedra apunte apuntes pagina paginas
 completo completa libro'''.split())
 PAGINAS = re.compile(r'\b(?:pp?|p[áa]gs?|p[áa]ginas?)\.?\s*(\d{1,4})\s*(?:-|–|—|a)\s*(\d{1,4})', re.I)
-DESCONOCIDAS_MAX = 8.0                                  # % de palabras que no existen en un PDF digital
+DESCONOCIDAS_AVISO = 8.0                                # % de palabras que no existen en un PDF digital: aviso
+DESCONOCIDAS_MAX = 20.0                                 # más que esto: el texto que se copia o se busca es basura
 
 
 def _norm(s):
@@ -177,9 +180,15 @@ def _leer(d, n, item, fila, motivos, avisos, tmp, ruta):
             sin = [i for i in escaneadas if letras[i] < 30]
             if sin:
                 avisos.append(f'{len(sin)} págs. escaneadas sin buscador adentro del PDF')
-        if desc > DESCONOCIDAS_MAX:
-            motivos.append(f'{desc:.0f} % de palabras que no existen')
-        fila['Se lee'] = f'Digital ({desc:.1f} % de palabras que no existen)'
+        if sum(letras) < 20 * n:
+            motivos.append('no tiene texto para buscar ni copiar (las páginas son imágenes o letras dibujadas)')
+            fila['Se lee'] = 'Sin texto'
+        else:
+            if desc > DESCONOCIDAS_MAX:
+                motivos.append(f'{desc:.0f} % de palabras que no existen: el texto que se busca o se copia no sirve')
+            elif desc > DESCONOCIDAS_AVISO:
+                avisos.append(f'{desc:.0f} % de palabras que no existen')
+            fila['Se lee'] = f'Digital ({desc:.1f} % de palabras que no existen)'
     m = PAGINAS.search(str(item.get('titulo', '')))
     if m:
         x, y = int(m.group(1)), int(m.group(2))
@@ -201,6 +210,6 @@ def _leer(d, n, item, fila, motivos, avisos, tmp, ruta):
             fila['Título en el texto'] = 'Sí'
         else:
             fila['Título en el texto'] = 'No'
-            motivos.append('en las primeras páginas no aparece ninguna palabra del título')
+            avisos.append('en las primeras páginas no aparece ninguna palabra del título')
     else:
         fila['Título en el texto'] = '—'

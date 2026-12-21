@@ -147,7 +147,8 @@ def hoja(d, i):
             if g is not None:
                 k, (ancho_pt, alto_pt), caja_ = q
                 Hs, Ws = g.shape
-                pix = pg.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY)
+                zona = (caja_ * pg.rotation_matrix) & pg.rect                  # donde está la imagen, en la hoja
+                pix = pg.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY, clip=zona)
                 v = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
                 s1, s2 = _parecido(np.rot90(g, k), v), _parecido(np.rot90(g, k + 2), v)
                 if abs(s1) + .05 >= abs(s2) and v.mean() > 90:
@@ -186,8 +187,22 @@ def hoja(d, i):
     g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
     oscura = bool(g.mean() < 110)                                              # una tapa con foto, un fondo negro
     bn = float(((g < 40) | (g > 215)).mean()) > .97
+    if ims and not bn and vis <= 40:                                           # imágenes de 1 bit: es blanco y negro
+        try:
+            bn = all(d.xref_get_key(im[0], 'BitsPerComponent')[1] == '1' or d.xref_get_key(im[0], 'ImageMask')[1] == 'true'
+                     for im in ims)
+        except Exception:
+            pass
+    ppp = 0.0                                                                  # resolución de las imágenes de la hoja
+    for im in ims:
+        try:
+            for r in pg.get_image_rects(im[0]):
+                if r.width > 20:
+                    ppp = max(ppp, im[2] / (r.width / 72))
+        except Exception:
+            pass
     return dict(img=np.where(g < 128, 0, 255).astype(np.uint8) if bn else g, bn=bn, directa=None, oscura=oscura,
-                modo='dibujada' if inv > 40 else 'forma', pts=(pg.rect.width, pg.rect.height))
+                modo='dibujada' if inv > 40 else 'forma', pts=(pg.rect.width, pg.rect.height), ppp=round(ppp))
 
 
 # ---------------------------------------------------------------- 2. al derecho (páginas escaneadas giradas)
@@ -236,22 +251,27 @@ def se_lee_mejor(g, rot, dpi, tmp):
     return b >= max(8, 1.5 * a)
 
 
-def orientacion(g, tmp):
-    """Grados (sentido horario) que hay que girar la hoja para que el texto quede al derecho: 0, 90, 180 o 270.
-    Solo se gira con mucha seguridad: dos lecturas de orientación (a 150 y a 300 ppp) tienen que coincidir y,
-    si dice «al revés», además la hoja dada vuelta se tiene que leer mejor (más palabras que existen)."""
+def orientacion_y_pista(g, tmp):
+    """(giro decidido, giro que sugiere la lectura a 150 ppp, su confianza). El giro decidido son los grados (sentido
+    horario) que hay que girar la hoja para que el texto quede al derecho: 0, 90, 180 o 270. Solo se gira con mucha
+    seguridad: dos lecturas de orientación (a 150 y a 300 ppp) tienen que coincidir y, si dice «al revés», además la
+    hoja dada vuelta se tiene que leer mejor (más palabras que existen)."""
     if (g < 128).mean() < .004:
-        return 0
+        return 0, 0, 0.0
     chica = cv2.resize(g, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
     rot, conf = _osd(chica, DPI // 2, tmp)
     if rot not in (90, 180, 270) or conf < (6 if rot == 180 else 4):
-        return 0
+        return 0, rot, conf
     rot2, conf2 = _osd(g, DPI, tmp)
     if rot2 != rot or conf2 < 2.5:
-        return 0
+        return 0, rot, conf
     if rot == 180 and not se_lee_mejor(chica, rot, DPI // 2, tmp):
-        return 0
-    return rot
+        return 0, rot, conf
+    return rot, rot, conf
+
+
+def orientacion(g, tmp):
+    return orientacion_y_pista(g, tmp)[0]
 
 
 CUARTOS = {0: 0, 90: 3, 180: 2, 270: 1}       # giro horario en grados -> cuartos de vuelta de np.rot90
@@ -420,11 +440,11 @@ def papel(pg, rot, xa, xb, ancho):
 
 # ---------------------------------------------------------------- 6. primera y segunda pasada: la geometría
 def _primera(g, tmp):
-    rot = orientacion(g, tmp)
+    rot, pista, conf = orientacion_y_pista(g, tmp)
     if rot:
         g = np.rot90(g, CUARTOS[rot])
     x, dos = lomo(g)
-    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15
+    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15, pista, conf
 
 
 def medir(origen, tmp, hilos=HILOS):
@@ -447,13 +467,22 @@ def medir(origen, tmp, hilos=HILOS):
                     p1[vuelo.pop(f)] = f.result()
         for f in cf.as_completed(list(vuelo)):
             p1[vuelo.pop(f)] = f.result()
+    # escaneos de costado: si por lo menos dos hojas se giraron con seguridad 90° o 270°, las hojas dudosas (tapas,
+    # hojas con gráficos) cuya lectura de orientación también dice 90° o 270° se giran para ese lado (cada una para el
+    # suyo: hay escaneos que alternan el sentido). En hojas derechas esa lectura dice 0 (o 180), no 90 ni 270.
+    if sum(1 for r in p1 if r[0] in (90, 270)) >= 2:
+        for i, r in enumerate(p1):
+            if r[0] == 0 and r[4] in (90, 270) and r[5] >= 1.0:
+                g = np.rot90(hoja(d, i)['img'], CUARTOS[r[4]])
+                x, dos = lomo(g)
+                p1[i] = (r[4], x, dos, g.shape[1] >= g.shape[0] * 1.15, r[4], r[5])
     apaisadas = sum(1 for r in p1 if r[3])
     con_lomo = sum(1 for r in p1 if r[1] is not None and r[2])                # lomo y texto de los dos lados
     dividir = con_lomo >= 1 and con_lomo >= .5 * apaisadas                    # un libro abierto, no unas diapositivas
     # pasada 2: cortar, enderezar y medir cada página
     pags, num = [], 0
     for i in range(n):
-        rot, x, _, _ = p1[i]
+        rot, x = p1[i][0], p1[i][1]
         h = hoja(d, i)
         g = h['img']
         visto = (g.shape[1], g.shape[0])
@@ -488,7 +517,7 @@ def medir(origen, tmp, hilos=HILOS):
             cv2.imwrite(rec, p[c[1]:c[3], c[0]:c[2]])
             pags.append(dict(n=num, hoja=i, rot=rot, xa=xa, xb=xb, alto=g.shape[0], ang=a, caja=c, bn=h['bn'],
                              directa=dict(h['directa']) if h['directa'] else None, modo=h['modo'], visto=visto,
-                             pts=h.get('pts'), papel=fondo, rec=rec))
+                             pts=h.get('pts'), papel=fondo, rec=rec, ppp=h.get('ppp') or 0))
             inf['dibujadas'] += h['modo'] == 'dibujada'
             inf['formas'] = inf.get('formas', 0) + (h['modo'] == 'forma')
     d.close()
@@ -641,9 +670,11 @@ def _dibujada(src, p, base, calidad):
         Image.fromarray(np.where(gris < 128, 0, 255).astype(np.uint8)).convert('1').save(base + '.tif', compression='group4', dpi=(DPI, DPI))
         img = base + '.tif'
     else:
-        esc = 200 / DPI
+        # no más resolución que la de las imágenes originales (un escaneo a 100 ppp no gana nada a 200)
+        salida = int(min(200, max(110, 1.15 * p['ppp']))) if p.get('ppp') else 200
+        esc = salida / DPI
         chica = cv2.resize(lienzo_ if color else gris, None, fx=esc, fy=esc, interpolation=cv2.INTER_AREA)
-        Image.fromarray(chica).save(base + '.jpg', quality=calidad, optimize=False, dpi=(200, 200))
+        Image.fromarray(chica).save(base + '.jpg', quality=calidad, optimize=False, dpi=(salida, salida))
         img = base + '.jpg'
     tam = (p['W'] * 72 / DPI, p['H'] * 72 / DPI)
     return img2pdf.convert(img, layout_fun=img2pdf.get_layout_fun(tam))
@@ -745,13 +776,12 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
     for k in range(0, len(minis), paso):
         if vistas >= muestra_osd:
             break
-        pix = d[k].get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+        pix = d[k].get_pixmap(dpi=DPI, colorspace=pymupdf.csGRAY)
         g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
         if (g < 128).mean() < .02:
             continue
         vistas += 1
-        rot, conf = _osd(g, 150, tmp)
-        if rot and conf >= 5 and (rot != 180 or se_lee_mejor(g, rot, 150, tmp)):
+        if orientacion(g, tmp):                     # mismo criterio que al leer las hojas
             giradas.append(k + 1)
     d.close()
     return peor, giradas
@@ -798,7 +828,8 @@ def mejorar(origen, destino, idioma='spa', titulo='', autor='', hilos=HILOS):
         problema = f'la página {peor[1]} no salió como debía (parecido {peor[0]})'
     elif giradas:
         problema = 'quedaron páginas giradas: ' + ', '.join(map(str, giradas))
-    elif despues > 2.2 * antes and despues > 5 << 20:
+    elif despues > 2.2 * antes and despues > 5 << 20 and despues / max(1, len(pags)) > 120 << 10:
+        # más del doble que el original y más de 120 KB por página (un libro escaneado liviano anda por 20 a 80 KB)
         problema = f'pesa demasiado: {despues >> 20} MB (el original, {antes >> 20} MB)'
     a = np.array([p['W'] for p in pags])
     inf.update(paginas=len(pags), quitadas_en_blanco=len(inf['en_blanco']), en_blanco=inf['en_blanco'][:30],

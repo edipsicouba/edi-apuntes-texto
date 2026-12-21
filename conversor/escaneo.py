@@ -41,6 +41,8 @@ MARCA = 'Apuntes digitales | EDI Psicología UBA'
 NARANJA = (1, 0.27, 0)                     # #FF4500
 MARGEN, ARRIBA = 75, 120                   # píxeles a 300 ppp: 6,4 mm a los costados y abajo, 10 mm arriba
 UMBRAL_PARECIDO = 0.85                     # cada página terminada se compara con la que debía salir
+UMBRAL_GENERAL = 0.945                     # o, si el detalle no alcanza, con el dibujo general de la página
+PISO_GENERAL = 0.88                        # menos que esto en el dibujo general: falta o sobra un pedazo de página
 HILOS = max(1, (os.cpu_count() or 2))
 
 
@@ -328,6 +330,18 @@ def _valle(col, w):
     return (a + b) // 2, True
 
 
+def _renglones(g, ancho=1100):
+    """Tinta de las letras por columna, sin contar la sombra del lomo, las manchas ni las fotos grandes: píxeles
+    bastante más oscuros que el fondo de su zona. Se mide en una copia chica; devuelve también su escala."""
+    e = min(1.0, ancho / g.shape[1])
+    p = cv2.resize(g, None, fx=e, fy=e, interpolation=cv2.INTER_AREA)
+    k = max(7, int(round(p.shape[1] / 85)) | 1)
+    fondo = cv2.GaussianBlur(cv2.morphologyEx(p, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))), (0, 0), k / 3)
+    letras = fondo.astype(np.float32) - p.astype(np.float32) > np.maximum(22, .18 * fondo)
+    h = letras.shape[0]
+    return letras[int(h * .1):int(h * .9)].mean(0), e
+
+
 def lomo(g):
     """(columna por donde cortar una hoja doble o None, hay texto de los dos lados)."""
     h, w = g.shape
@@ -335,7 +349,136 @@ def lomo(g):
         return None, False
     col = (g[int(h * .08):int(h * .92)] < 128).mean(0)
     x, dos = _franja(col, w)
-    return (x, dos) if x is not None else _valle(col, w)
+    if x is None:
+        x, dos = _valle(col, w)
+    if x is None:                                                            # la sombra del libro abierto lo tapa
+        letras, e = _renglones(g)
+        x, dos = _franja(letras, len(letras))
+        if x is None:
+            x, dos = _valle(letras, len(letras))
+        x = None if x is None else int(round(x / e))
+        if x is not None:
+            x, pisa = _afinar(g, x)
+            x, dos = (x, dos) if pisa < 3 else (None, False)
+    elif dos:
+        x = _afinar(g, x)[0]
+    if x is None:
+        x = _sombra(g)
+        dos = x is not None
+    return x, dos
+
+
+def _sombra(g, medio=.5, margen=.08, tramo=20, veces=1.5):
+    """Sin blanco entre las dos páginas: el lomo es una raya de sombra, de arriba abajo (a veces apenas inclinada) y
+    más oscura que el texto. Se busca la recta con más sombra en su parte más clara (el percentil «tramo» de 20 pedazos
+    de alto): una foto o un cuadro no llegan de punta a punta y no pasan por lomo. Devuelve la columna o None."""
+    h, w = g.shape
+    t = g[int(h * .08):int(h * .92)] < 128
+    alto = len(t) // 20
+    t = t[:alto * 20].reshape(20, alto, w).mean(1)
+    texto = float(np.median(t.mean(0)[int(w * .1):int(w * .9)]))
+    t = cv2.blur(t.astype(np.float32), (max(3, int(w * .006)), 1))
+    xs = np.arange(int(w * (medio - margen)), int(w * (medio + margen)), max(1, w // 900))
+    mejor, x, inc = 0.0, None, 0.0
+
+    def oscura(columnas, inclinada):
+        filas = np.clip(columnas[None, :] + np.linspace(-inclinada, inclinada, 20)[:, None], 0, w - 1).astype(int)
+        return np.percentile(np.take_along_axis(t, filas, 1), tramo, axis=0)
+    for inclinada in np.arange(-.015, .0151, .0025) * w:
+        v = oscura(xs, inclinada)
+        if v.max() > mejor:
+            mejor, x, inc = float(v.max()), int(xs[int(np.argmax(v))]), inclinada
+    if x is None or texto <= .004 or mejor < max(.14, veces * texto):
+        return None
+    costados = oscura(np.array([x - int(w * .07), x + int(w * .07)]), inc)
+    return x if costados.max() < .8 * mejor else None                          # angosta: no es un cuadro sombreado
+
+
+def _letras_cerca(g, x, ancho=.03):
+    """Cuántas letras pisa cada columna cerca de x (manchas del tamaño de una letra, bastante más oscuras que el
+    fondo de su zona) y en qué columna de la hoja empieza la cuenta."""
+    h, w = g.shape
+    m = int(w * ancho)
+    a, b = max(0, x - m), min(w, x + m)
+    z = g[:, a:b]
+    c = cv2.resize(z, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA)
+    q = max(5, (max(9, w // 85) // 4) | 1)
+    fondo = cv2.GaussianBlur(cv2.morphologyEx(c, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (q, q))), (0, 0), 2)
+    fondo = cv2.resize(fondo, (z.shape[1], z.shape[0]), interpolation=cv2.INTER_LINEAR).astype(np.int16)
+    n, _, st, _ = cv2.connectedComponentsWithStats((fondo - z > np.maximum(40, fondo // 4)).astype(np.uint8), connectivity=8)
+    x0, an, al, area = st[1:, 0], st[1:, 2], st[1:, 3], st[1:, 4]
+    letra = (al > h * .0035) & (al < h * .03) & (an > w * .0008) & (an < w * .04) & (area > .12 * al * an)
+    pisa = np.zeros(b - a + 1, int)
+    for i, k in zip(x0[letra], an[letra]):
+        pisa[i + 1:i + k] += 1
+    return pisa[:-1], a
+
+
+def _afinar(g, x):
+    """Corre el corte lo justo para que no pise ninguna letra y le quede blanco de los dos lados. Devuelve también
+    cuántas letras pisa."""
+    pisa, a = _letras_cerca(g, x)
+    k, tope = x - a, int(g.shape[1] * .012)
+    huecos = np.flatnonzero(np.diff(np.concatenate([[0], (pisa == 0).astype(np.int8), [0]]))).reshape(-1, 2)
+    if not len(huecos):
+        return x, int(pisa[k])
+    lejos = lambda p, q: 0 if p <= k < q else min(abs(p - k), abs(q - 1 - k))
+    p, q = max(huecos, key=lambda r: min(r[1] - r[0], 2 * tope) - lejos(*r))
+    aire = min(tope, (q - p) // 2)
+    desde, hasta = p + (0 if p == 0 else aire), q - 1 - (0 if q == len(pisa) else aire)
+    return a + int(min(max(k, desde), max(desde, hasta))), 0
+
+
+def lomo_parejo(p1, imagen):
+    """En un libro escaneado el lomo cae siempre más o menos en el mismo lugar. Las hojas donde no se encontró, o
+    donde quedó lejos del de las demás (el blanco entre dos columnas de una tabla), se cortan en ese lugar si ahí
+    se ve el lomo. imagen(i) da la hoja i ya derecha."""
+    lugares = [r[1] / r[6] for r in p1 if r[3] and r[1] is not None and r[2]]
+    if len(lugares) < 4:
+        return
+    medio = float(np.median(lugares))
+    if np.mean([abs(v - medio) < .05 for v in lugares]) < .7:                 # hojas sueltas, no un libro
+        return
+    for i, r in enumerate(p1):
+        if not r[3] or (r[1] is not None and abs(r[1] / r[6] - medio) < .035):
+            continue
+        g = imagen(i)
+        x = _lomo_en(g, medio)
+        if x is None:
+            continue
+        if r[1] is not None:
+            pisa, a = _letras_cerca(g, x)
+            if pisa[x - a] >= 3:                                              # ahí no se ve limpio: queda como estaba
+                continue
+        p1[i] = (r[0], x, True) + tuple(r[3:])
+
+
+def _lomo_en(g, medio):
+    """Dónde cortar una hoja de la que ya se sabe más o menos dónde tiene el lomo. None si ahí hay texto corrido."""
+    w = g.shape[1]
+    huecos_de = lambda libre: np.flatnonzero(np.diff(np.concatenate([[0], libre.astype(np.int8), [0]]))).reshape(-1, 2)
+    letras, e = _renglones(g)                                                 # 1) el medio del blanco más ancho
+    n = len(letras)
+    k = max(3, int(n * .012))
+    s = np.convolve(letras, np.ones(k) / k, mode='same')
+    a, b = int(n * (medio - .05)), int(n * (medio + .05))
+    texto = float(np.median(np.concatenate([letras[int(n * .1):a], letras[b:int(n * .9)]])))
+    huecos = huecos_de(s[a:b] < .3 * texto) if texto > .004 else []
+    if len(huecos):
+        p, q = max(huecos, key=lambda t: t[1] - t[0])
+        x, pisa = _afinar(g, int(round((a + (p + q) / 2) / e)))
+        if pisa < 3:
+            return x
+    for tramo, veces in ((20, 1.5), (30, 1.65)):                              # 2) la sombra del libro abierto
+        x = _sombra(g, medio, .05, tramo, veces)
+        if x is not None:
+            return x
+    pisa, a = _letras_cerca(g, int(w * medio), .04)                           # 3) un blanco finito entre dos textos
+    huecos = [t for t in huecos_de(pisa == 0) if t[1] - t[0] >= .001 * w and t[0] > 0 and t[1] < len(pisa)]
+    if not huecos or pisa.mean() < 3:
+        return None
+    p, q = max(huecos, key=lambda t: t[1] - t[0])
+    return a + int(p + q) // 2
 
 
 def angulo(g):
@@ -424,6 +567,10 @@ def en_blanco(g):
     return True
 
 
+def _claro(papel_):
+    return int(round(255 * (.299 * papel_[0] + .587 * papel_[1] + .114 * papel_[2])))
+
+
 def papel(pg, rot, xa, xb, ancho):
     """Color del papel de esta parte de la hoja (None si es blanco o no se puede saber)."""
     pix = pg.get_pixmap(dpi=36, colorspace=pymupdf.csRGB)
@@ -444,7 +591,18 @@ def _primera(g, tmp):
     if rot:
         g = np.rot90(g, CUARTOS[rot])
     x, dos = lomo(g)
-    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15, pista, conf
+    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15, pista, conf, g.shape[1]
+
+
+def _girar_recorte(d, q, visto):
+    """La hoja se gira q cuartos de vuelta (como np.rot90): el lugar donde empieza la parte visible de la imagen
+    (ox, oy) se mide en la imagen girada. Sin esto, una hoja de costado con la imagen recortada salía corrida."""
+    k, e = d['k'], d['esc']
+    W, H = (d['Ws'], d['Hs']) if k % 2 == 0 else (d['Hs'], d['Ws'])            # imagen entera, como se veía
+    W, H = W * e, H * e
+    ox, oy, (vw, vh) = d['ox'], d['oy'], visto
+    d['ox'], d['oy'] = {0: (ox, oy), 1: (oy, W - ox - vw), 2: (W - ox - vw, H - oy - vh), 3: (H - oy - vh, ox)}[q % 4]
+    d['k'] = (k + q) % 4
 
 
 def medir(origen, tmp, hilos=HILOS):
@@ -475,7 +633,8 @@ def medir(origen, tmp, hilos=HILOS):
             if r[0] == 0 and r[4] in (90, 270) and r[5] >= 1.0:
                 g = np.rot90(hoja(d, i)['img'], CUARTOS[r[4]])
                 x, dos = lomo(g)
-                p1[i] = (r[4], x, dos, g.shape[1] >= g.shape[0] * 1.15, r[4], r[5])
+                p1[i] = (r[4], x, dos, g.shape[1] >= g.shape[0] * 1.15, r[4], r[5], g.shape[1])
+    lomo_parejo(p1, lambda i: np.ascontiguousarray(np.rot90(hoja(d, i)['img'], CUARTOS[p1[i][0]])) if p1[i][0] else hoja(d, i)['img'])
     apaisadas = sum(1 for r in p1 if r[3])
     con_lomo = sum(1 for r in p1 if r[1] is not None and r[2])                # lomo y texto de los dos lados
     dividir = con_lomo >= 1 and con_lomo >= .5 * apaisadas                    # un libro abierto, no unas diapositivas
@@ -490,7 +649,7 @@ def medir(origen, tmp, hilos=HILOS):
             g = np.ascontiguousarray(np.rot90(g, CUARTOS[rot]))
             inf['giradas'] += 1
             if h['directa']:
-                h['directa']['k'] = (h['directa']['k'] + CUARTOS[rot]) % 4
+                _girar_recorte(h['directa'], CUARTOS[rot], visto)
         cortes = [(0, g.shape[1])] if (x is None or not dividir) else [(0, x), (x, g.shape[1])]
         inf['dobles'] += len(cortes) == 2
         for xa, xb in cortes:
@@ -513,6 +672,10 @@ def medir(origen, tmp, hilos=HILOS):
                 fondo = papel(d[i], rot, xa, xb, g.shape[1]) if h['modo'] != 'dibujada' else None
             except Exception:
                 pass
+            if fondo and a:
+                afuera = girar(np.zeros(p.shape[:2], np.uint8), a, False) > 127
+                p = p.copy()
+                p[afuera] = _claro(fondo)
             rec = os.path.join(tmp, f'c{len(pags):05d}.png')
             cv2.imwrite(rec, p[c[1]:c[3], c[0]:c[2]])
             pags.append(dict(n=num, hoja=i, rot=rot, xa=xa, xb=xb, alto=g.shape[0], ang=a, caja=c, bn=h['bn'],
@@ -695,7 +858,7 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
                 rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA)
                 if p['bn']:
                     rec = np.where(rec < 128, 0, 255).astype(np.uint8)
-            claro = int(round(255 * (.299 * p['papel'][0] + .587 * p['papel'][1] + .114 * p['papel'][2]))) if p.get('papel') else 255
+            claro = _claro(p['papel']) if p.get('papel') else 255
             im = np.full((p['H'], p['W']), claro, np.uint8)
             im[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
             base = os.path.join(tmp, f'p{k:05d}')
@@ -748,6 +911,11 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
     return palabras, minis
 
 
+def _igualdad(a, b):
+    a, b = np.float64(a) - float(np.mean(a)), np.float64(b) - float(np.mean(b))
+    return float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+
+
 def comprobar(destino, minis, tmp, muestra_osd=8):
     """Dibuja cada página del PDF terminado y la compara con la que debía salir; además mira con el OCR de
     orientación unas cuantas páginas con texto: ninguna tiene que haber quedado girada."""
@@ -762,10 +930,13 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
         if abs(dx) <= 2 and abs(dy) <= 2:             # corrimientos de menos de 1,5 mm no cuentan (redondeos)
             b = cv2.warpAffine(b.astype(np.float32), np.float32([[1, 0, -dx], [0, 1, -dy]]), (b.shape[1], b.shape[0]),
                                borderMode=cv2.BORDER_REPLICATE)
-        a -= a.mean()
-        b -= b.mean()
-        s = float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+        s = _igualdad(a, b)
         tinta = float((m < 160).mean())
+        general = _igualdad(cv2.GaussianBlur(np.float32(a), (0, 0), 2.2), cv2.GaussianBlur(np.float32(b), (0, 0), 2.2))
+        if .7 <= s < UMBRAL_PARECIDO and abs(dx) <= 2 and abs(dy) <= 2 and general >= UMBRAL_GENERAL:
+            s = UMBRAL_PARECIDO
+        elif tinta >= .02 and general < PISO_GENERAL:    # un párrafo de menos (o de más) casi no cambia el detalle
+            s = min(s, general - .05)
         if tinta < .003:                                 # casi en blanco: no hay nada que comparar
             continue
         if tinta < .02:                                  # muy poca tinta: el parecido es inestable, más tolerancia

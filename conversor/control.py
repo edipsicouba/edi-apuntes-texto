@@ -21,7 +21,7 @@ import numpy as np
 import pymupdf
 from PIL import Image
 
-from . import buzon, clasificar, escaneo, semaforo
+from . import buzon, clasificar, cortes, escaneo, semaforo
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
@@ -131,6 +131,13 @@ def revisar(item, tmp):
             motivos.append('el PDF no tiene páginas')
         if d is not None and n:
             _leer(d, n, item, fila, motivos, avisos, tmp, ruta)
+            if item.get('estado') == 'Escaneo mejorado':
+                try:
+                    x = cortes.resumen(cortes.revisar(d))
+                    if x:
+                        avisos.append(x)
+                except Exception as e:
+                    print(f'  {item["id"]}: sin revisar los cortes ({type(e).__name__}: {e})', flush=True)
             if motivos:
                 foto = os.path.join(tmp, 'contacto.jpg')
                 try:

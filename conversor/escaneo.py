@@ -715,6 +715,29 @@ def medir(origen, tmp, hilos=HILOS):
     return pags, inf
 
 
+TOPE_ANCHO = 1.25                             # el ancho de la hoja nueva no pasa de 1,25 veces el de la página típica
+
+
+def _medidas(ps):
+    """(ancho del contenido, alto del contenido, arranque típico, cuánto puede crecer cada página) de un grupo.
+
+    Un escaneo que mezcla hojas simples y dobles del mismo tamaño trae las páginas de las dobles a la mitad de escala:
+    si la hoja nueva se midiera por las simples, el texto de las otras ocuparía media página. Por eso el ancho lo fija la
+    página típica (las más anchas se achican, sin perder detalle) y, si las mitades son las menos, crecen ellas."""
+    an = np.array([p['caja'][2] - p['caja'][0] for p in ps], float)
+    al = np.array([p['caja'][3] - p['caja'][1] for p in ps], float)
+    mitad = np.array([p['xb'] - p['xa'] < .8 * (p['visto'][1] if p['rot'] in (90, 270) else p['visto'][0]) for p in ps])
+    crece = np.ones(len(ps))
+    if mitad.sum() >= 2 and (~mitad).sum() > mitad.sum():
+        r = float(np.median(an[~mitad]) / np.median(an[mitad]))
+        if r > TOPE_ANCHO:
+            crece[mitad] = min(1.8, r)
+    an, al = an * crece, al * crece
+    ancho = min(float(np.percentile(an, 97)), TOPE_ANCHO * float(np.median(an)))
+    alto = float(np.percentile(al * np.minimum(1.0, ancho / an), 97))
+    return int(ancho), int(alto), float(np.median([p['caja'][1] for p in ps])), crece
+
+
 def lienzo(pags):
     """Todas las páginas del mismo tamaño (las tablas apaisadas que no entran, en una hoja acostada). El contenido va
     centrado a lo ancho y arriba; si en el original empezaba bastante más abajo (comienzo de capítulo), conserva
@@ -727,24 +750,24 @@ def lienzo(pags):
         grupos.setdefault(grupo(p), []).append(p)
     medidas = {}
     for gr, ps in grupos.items():
-        an = np.array([p['caja'][2] - p['caja'][0] for p in ps])
-        al = np.array([p['caja'][3] - p['caja'][1] for p in ps])
-        medidas[gr] = (int(np.percentile(an, 97)) + 2 * MARGEN, int(np.percentile(al, 97)) + ARRIBA + MARGEN,
-                       float(np.median([p['caja'][1] for p in ps])))
+        an, al, med, crece = _medidas(ps)
+        medidas[gr] = (an + 2 * MARGEN, al + ARRIBA + MARGEN, med)
+        for p, c in zip(ps, crece):
+            p['crece'] = float(c)
     principal = max(grupos, key=lambda gr: len(grupos[gr]))
     for p in pags:
         W, H, med = medidas[grupo(p)]
         x0, y0, x1, y1 = p['caja']
         cw, ch = x1 - x0, y1 - y0
-        f = min(1.0, (W - 2 * MARGEN) / cw, (H - ARRIBA - MARGEN) / ch)
+        f = min(p['crece'], (W - 2 * MARGEN) / cw, (H - ARRIBA - MARGEN) / ch)
         Wp, Hp = W, H
         if cw > ch and W < H:                                                 # contenido apaisado en hoja vertical
-            f2 = min(1.0, (H - 2 * MARGEN) / cw, (W - ARRIBA - MARGEN) / ch)
+            f2 = min(p['crece'], (H - 2 * MARGEN) / cw, (W - ARRIBA - MARGEN) / ch)
             if f2 > f + .1:
                 f, Wp, Hp = f2, H, W
         w, h = int(round(cw * f)), int(round(ch * f))
-        baja = y0 - med if (Wp, Hp) == (W, H) else 0
-        dy = ARRIBA + (int(baja) if baja > .04 * p['alto'] else 0)
+        baja = (y0 - med) * f if (Wp, Hp) == (W, H) else 0
+        dy = ARRIBA + (int(baja) if baja > .04 * p['alto'] * f else 0)
         p.update(f=f, W=Wp, H=Hp, dx=(Wp - w) // 2, dy=max(ARRIBA, min(dy, Hp - MARGEN - h)), w=w, h=h)
     return medidas[principal][:2]
 
@@ -850,10 +873,11 @@ def _dibujada(src, p, base, calidad):
     im = girar(np.ascontiguousarray(im[:, p['xa']:p['xb']]), p['ang'], False)
     x0, y0, x1, y1 = p['caja']
     rec = im[y0:y1, x0:x1]
-    if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
-        rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA)
-    lienzo_ = np.full((p['H'], p['W'], 3), 255, np.uint8)
-    lienzo_[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
+    k = 1 / p['f']                                   # la página se arma a la escala del original: achicarla no le quita detalle
+    W, H = int(round(p['W'] * k)), int(round(p['H'] * k))
+    dx, dy = min(int(round(p['dx'] * k)), W - rec.shape[1]), min(int(round(p['dy'] * k)), H - rec.shape[0])
+    lienzo_ = np.full((H, W, 3), 255, np.uint8)
+    lienzo_[dy:dy + rec.shape[0], dx:dx + rec.shape[1]] = rec
     hsv = cv2.cvtColor(cv2.resize(rec, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2HSV)
     color = float((hsv[..., 1] > 60).mean()) > .02
     gris = cv2.cvtColor(lienzo_, cv2.COLOR_RGB2GRAY)
@@ -883,7 +907,7 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
         for k, p in enumerate(pags):
             rec = cv2.imread(p['rec'], cv2.IMREAD_GRAYSCALE)
             if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
-                rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA)
+                rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA if p['f'] < 1 else cv2.INTER_CUBIC)
                 if p['bn']:
                     rec = np.where(rec < 128, 0, 255).astype(np.uint8)
             claro = _claro(p['papel']) if p.get('papel') else 255

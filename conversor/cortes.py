@@ -116,6 +116,20 @@ def revisar(d):
     return malos
 
 
+_CAJA = re.compile(rb'q\s+' + _N + rb' ' + _N + rb' ' + _N + rb' ' + _N + rb' re\s+W\s+n')
+
+
+def ancho_util(d):
+    """Qué parte del ancho de la hoja ocupa el contenido en la página típica (en el celular, la hoja llena la pantalla:
+    si el contenido ocupa la mitad, la letra se ve a la mitad). None si no se puede saber."""
+    v = []
+    for pg in d:
+        m = _CAJA.search(pg.read_contents())
+        if m:
+            v.append(float(m.group(3)) / pg.rect.width)
+    return float(np.median(v)) if len(v) >= .5 * len(d) and v else None
+
+
 def resumen(malos):
     """Una línea para «Avisos»."""
     grupos = {}

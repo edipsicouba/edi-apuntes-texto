@@ -15,7 +15,7 @@ Desde el 6/12/2026 nada se reemplaza sin pasar el semáforo (semaforo.py); el re
 MODO «escaneo» (programa 3, desde el 21/12/2026): en vez de volver a tipear el texto, arma el «escaneo mejorado»
 (escaneo.py) a partir del original —la versión escaneada guardada en el historial, si el texto ya se había
 convertido— y lo pone en el Drive del EDI y en el Drive público (el que lee la web), con el mismo ID en los dos.
-CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano); vacío = todas.
+CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano), o TODAS; hace falta en modo escaneo.
 """
 import concurrent.futures as cf
 import hashlib
@@ -243,6 +243,9 @@ def seguro(item):
 
 def main():
     limite = time.time() + MINUTOS * 60
+    if MODO == 'escaneo' and not CLAVES:
+        print('Modo escaneo: falta elegir las cátedras (claves), por ejemplo PS-798,PS-719, o TODAS.', flush=True)
+        return
     lista = buzon.pendientes(MODO, CLAVES) if MODO == 'escaneo' else buzon.pendientes(MODO)
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido

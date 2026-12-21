@@ -197,14 +197,9 @@ CUARTOS = {0: 0, 90: 3, 180: 2, 270: 1}       # giro horario en grados -> cuarto
 
 
 # ---------------------------------------------------------------- 3. hoja doble: el lomo
-def lomo(g):
-    """(columna por donde cortar una hoja doble o None, hay texto de los dos lados). El lomo es una franja en el
-    centro sin texto: blanca, con una raya fina (el canto) o con la sombra oscura del libro abierto. Se corta por
-    el medio de esa franja."""
-    h, w = g.shape
-    if w < h * 1.15:
-        return None, False
-    col = (g[int(h * .08):int(h * .92)] < 128).mean(0)
+def _franja(col, w):
+    """Lomo ancho: una franja en el centro sin texto, blanca, con una raya fina (el canto) o con la sombra oscura
+    del libro abierto. Devuelve (columna del medio de la franja o None, hay texto de los dos lados)."""
     z0, z1 = int(w * .33), int(w * .67)
     franja = (col[z0:z1] < .003) | (col[z0:z1] > .6)
     tramos, ini = [], None
@@ -230,7 +225,38 @@ def lomo(g):
     return x, min(izq, der) > .004
 
 
-# ---------------------------------------------------------------- 4. derecha (enderezar unos grados)
+def _valle(col, w):
+    """Lomo angosto (fotocopias recortadas justo: 2 a 4 % del ancho, a veces con la raya del canto en el medio):
+    un valle de tinta cerca del centro mucho más claro que el texto de las dos páginas."""
+    k = max(3, int(w * .015))
+    s = np.convolve(col, np.ones(k) / k, mode='same')
+    z0, z1 = int(w * .38), int(w * .62)
+    x = z0 + int(np.argmin(s[z0:z1]))
+    m = int(w * .04)
+    izq, der = col[int(w * .08):max(int(w * .08) + 1, x - m)], col[min(x + m, int(w * .92) - 1):int(w * .92)]
+    if not len(izq) or not len(der):
+        return None, False
+    texto = min(float(np.median(izq)), float(np.median(der)))
+    if texto <= .004 or s[x] >= .2 * texto:
+        return None, False
+    a = b = x                                                                # el valle entero, para cortar por el medio
+    while a > z0 - int(w * .05) and s[a - 1] < .5 * texto:
+        a -= 1
+    while b < z1 + int(w * .05) and s[b + 1] < .5 * texto:
+        b += 1
+    return (a + b) // 2, True
+
+
+def lomo(g):
+    """(columna por donde cortar una hoja doble o None, hay texto de los dos lados)."""
+    h, w = g.shape
+    if w < h * 1.15:
+        return None, False
+    col = (g[int(h * .08):int(h * .92)] < 128).mean(0)
+    x, dos = _franja(col, w)
+    return (x, dos) if x is not None else _valle(col, w)
+
+
 def angulo(g):
     s = 1200 / max(g.shape)
     b = (cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) < 140).astype(np.uint8)

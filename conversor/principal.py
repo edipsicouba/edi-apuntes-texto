@@ -11,6 +11,11 @@ Variables: PARTE / PARTES (qué porción le toca a esta máquina), MINUTOS (tiem
 MODO: «normal» (pendientes) o «rehacer» (los ya convertidos con el programa anterior: se devuelven al escaneo,
 se convierten de nuevo con el programa corregido y solo se reemplazan si pasan el semáforo).
 Desde el 6/12/2026 nada se reemplaza sin pasar el semáforo (semaforo.py); el resultado va a «Control de calidad».
+
+MODO «escaneo» (programa 3, desde el 21/12/2026): en vez de volver a tipear el texto, arma el «escaneo mejorado»
+(escaneo.py) a partir del original —la versión escaneada guardada en el historial, si el texto ya se había
+convertido— y lo pone en el Drive del EDI y en el Drive público (el que lee la web), con el mismo ID en los dos.
+CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano); vacío = todas.
 """
 import concurrent.futures as cf
 import hashlib
@@ -21,7 +26,7 @@ import tempfile
 import time
 import traceback
 
-from . import buzon, clasificar, semaforo, texto
+from . import buzon, clasificar, escaneo, semaforo, texto
 
 # Textos que no están en castellano: ID del PDF del EDI → idioma de tesseract (por ahora, Francés de PS-839).
 try:
@@ -39,6 +44,9 @@ MAX_MB = float(os.environ.get('MAX_MB', '120'))
 LIMITE = int(os.environ.get('LIMITE', '0') or 0)           # pruebas: como mucho esta cantidad por máquina
 MODO = os.environ.get('MODO', 'normal') or 'normal'
 PROGRAMA = 2                                              # versión del programa (orden de columnas, láminas, semáforo)
+CLAVES = [c.strip().upper() for c in os.environ.get('CLAVES', '').replace(';', ',').split(',') if c.strip()]
+HILOS_ESCANEO = int(os.environ.get('HILOS_ESCANEO', '2'))
+MAX_MB_ESCANEO = float(os.environ.get('MAX_MB_ESCANEO', '400'))
 
 
 def uno(item):
@@ -166,7 +174,60 @@ def rehacer(item):
         return convertir_y_subir(item, pdf, paginas, tmp, t0, viejo=(mv, par))
 
 
+def escanear(item):
+    """Programa 3: el escaneo mejorado de un texto. Si algo no sale bien, el archivo queda como estaba y en
+    «Detalle» se anota por qué."""
+    id_ = item['id']
+    t0 = time.time()
+    estado = item.get('estado') or ''
+    with tempfile.TemporaryDirectory() as tmp:
+        orig = os.path.join(tmp, 'original.pdf')
+        if (item.get('mb') or 0) > MAX_MB_ESCANEO:
+            buzon.nota(id_, f'programa 3: muy grande ({item.get("mb")} MB), queda como estaba')
+            return id_, 'Grande', 0
+        if item.get('rev'):                                 # la versión escaneada guardada en el historial
+            ok = buzon.bajar_original(id_, item['rev'], orig)
+        elif estado in ('Convertido', 'Escaneo mejorado'):
+            buzon.nota(id_, 'programa 3: no está guardada la versión escaneada; queda como estaba')
+            return id_, 'SinOriginal', 0
+        else:                                               # nunca se convirtió: el archivo de hoy es el original
+            ok = buzon.bajar(id_, orig)
+        if not ok:
+            buzon.nota(id_, 'programa 3: no se pudo bajar el original; queda como estaba')
+            return id_, 'SinBajar', 0
+        if estado in ('', 'Restaurado'):                    # nunca pasó por el programa: ¿es un escaneo?
+            try:
+                tipo, paginas, prop = clasificar.clasificar(orig)
+            except Exception as e:
+                buzon.estado(id_, 'Error', detalle=f'no abre como PDF: {type(e).__name__}')
+                return id_, 'Error', 0
+            if tipo != 'escaneo':
+                buzon.estado(id_, 'Digital', paginas=paginas, detalle=f'{int(prop * 100)} % escaneado')
+                return id_, 'Digital', time.time() - t0
+        nuevo = os.path.join(tmp, 'nuevo.pdf')
+        inf = escaneo.mejorar(orig, nuevo, idioma=IDIOMAS.get(id_, 'spa'), titulo=item.get('titulo') or '', hilos=HILOS_ESCANEO)
+        if inf.get('problema'):
+            buzon.nota(id_, 'programa 3: no se subió, ' + inf['problema'])
+            return id_, 'Revisar', time.time() - t0
+        j = buzon.subir_escaneo(id_, nuevo, paginas=inf['paginas'], detalle=escaneo.resumen(inf), programa=escaneo.PROGRAMA)
+        if not j.get('ok'):
+            buzon.nota(id_, 'programa 3: ' + str(j.get('error', 'no se pudo subir'))[:150])
+            return id_, 'SinSubir', time.time() - t0
+        print(f'  {id_}: {escaneo.resumen(inf)}; {inf["kb_antes"]} → {inf["kb_despues"]} KB; '
+              f'publicado: {j.get("publicado")}', flush=True)
+        return id_, 'Mejorado' if j.get('publicado') else 'MejoradoSinPublicar', time.time() - t0
+
+
 def seguro(item):
+    if MODO == 'escaneo':
+        try:
+            return escanear(item)
+        except SystemExit:
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            buzon.nota(item['id'], f'programa 3: falló ({type(e).__name__}: {str(e)[:120]}); queda como estaba')
+            return item['id'], 'Falló', 0
     try:
         return rehacer(item) if MODO == 'rehacer' else uno(item)
     except SystemExit:
@@ -182,12 +243,13 @@ def seguro(item):
 
 def main():
     limite = time.time() + MINUTOS * 60
-    lista = buzon.pendientes(MODO)
+    lista = buzon.pendientes(MODO, CLAVES) if MODO == 'escaneo' else buzon.pendientes(MODO)
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido
     if LIMITE:
         mia = mia[:LIMITE]
-    print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} pendientes (de {len(lista)} en total), {TRABAJOS} a la vez', flush=True)
+    print(f'Modo {MODO}{" (" + ", ".join(CLAVES) + ")" if CLAVES else ""}. Parte {PARTE + 1} de {PARTES}: '
+          f'{len(mia)} pendientes (de {len(lista)} en total), {TRABAJOS} a la vez', flush=True)
     cuenta = {}
     with cf.ProcessPoolExecutor(max_workers=TRABAJOS) as ex:
         enviados = {}

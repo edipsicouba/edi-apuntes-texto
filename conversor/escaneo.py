@@ -1,0 +1,736 @@
+"""Programa 3 · «escaneo mejorado» (desde el 21/12/2026).
+
+Para los escaneos. La página que se ve es la del original: nada se vuelve a tipear, así que no puede aparecer una
+palabra mal leída. Cambia lo de afuera del texto: una página por hoja (las hojas dobles de un libro se separan por
+el lomo), cada página derecha y al derecho, márgenes parejos, todas del mismo tamaño, sin páginas en blanco y,
+debajo de la imagen, una capa de texto invisible para buscar, seleccionar y copiar.
+
+Dos reglas:
+  1. Ninguna operación borra tinta de adentro de la página. Solo se gira, se mueve y se recorta por afuera del
+     contenido: la caja de contenido de cada página queda siempre entera.
+  2. Si la hoja del original es una sola imagen (lo habitual en un escaneo), esa imagen NO se vuelve a comprimir:
+     la página nueva muestra la misma imagen del archivo original, acomodada con una matriz (giro, corte, posición)
+     y un recorte. Calidad idéntica y el archivo pesa casi lo mismo. Si no se puede (varias imágenes por hoja,
+     texto visible encima, imagen espejada), la hoja se dibuja de nuevo.
+
+Uso:  mejorar(origen, destino, idioma='spa', titulo='') -> dict con lo que se hizo (y 'problema' si no sirve).
+"""
+import concurrent.futures as cf
+import math
+import os
+import re
+import subprocess
+import tempfile
+import time
+
+import cv2
+import img2pdf
+import numpy as np
+import pymupdf
+from PIL import Image
+
+pymupdf.TOOLS.mupdf_display_errors(False)
+DPI = 300
+PROGRAMA = 3
+MARCA = 'Apuntes digitales | EDI Psicología UBA'
+NARANJA = (1, 0.27, 0)                     # #FF4500
+MARGEN, ARRIBA = 75, 120                   # píxeles a 300 ppp: 6,4 mm a los costados y abajo, 10 mm arriba
+UMBRAL_PARECIDO = 0.85                     # cada página terminada se compara con la que debía salir
+HILOS = max(1, (os.cpu_count() or 2))
+
+
+# ---------------------------------------------------------------- 1. cada hoja del PDF, tal como se ve
+def _cuartos(pg, xref):
+    """Cuántos cuartos de vuelta (como np.rot90) lleva la imagen guardada para quedar como se ve la página, y el
+    tamaño real de la imagen en puntos. Sale de la matriz con que el PDF ubica la imagen y del giro de la página.
+    None si está espejada, torcida de más o no cubre la hoja."""
+    r = pg.get_image_rects(xref, transform=True)
+    if len(r) != 1:
+        return None
+    caja_, m = r[0]
+    if m.a * m.d - m.b * m.c <= 0:                                             # espejada
+        return None
+    tot = (math.degrees(math.atan2(m.b, m.a)) + pg.rotation) % 360             # giro horario total
+    q = int(round(tot / 90)) % 4
+    if abs(((tot - q * 90 + 180) % 360) - 180) > 8:                            # no es un cuarto de vuelta
+        return None
+    c = pg.cropbox
+    if caja_.width < c.width * .9 or caja_.height < c.height * .9:
+        return None
+    return {0: 0, 1: 3, 2: 2, 3: 1}[q], (math.hypot(m.a, m.b), math.hypot(m.c, m.d)), caja_
+
+
+def _parecido(g, v):
+    """Parecido entre dos vistas de la misma hoja, mirando los bloques (márgenes, párrafos): aguanta corrimientos."""
+    c = cv2.GaussianBlur(cv2.resize(g, (v.shape[1], v.shape[0]), interpolation=cv2.INTER_AREA).astype(np.float32), (0, 0), 4)
+    w = cv2.GaussianBlur(v.astype(np.float32), (0, 0), 4)
+    a, b = c - c.mean(), w - w.mean()
+    return float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+
+
+def _letras(pg):
+    """Letras visibles e invisibles (capa de OCR vieja) de la hoja."""
+    vis = inv = 0
+    try:
+        for s in pg.get_texttrace():
+            n = len(s.get('chars', ()))
+            if s.get('type', 0) == 3 or s.get('opacity', 1) == 0:
+                inv += n
+            else:
+                vis += n
+    except Exception:
+        pass
+    return vis, inv
+
+
+def _decodificar(d, xref):
+    """La imagen guardada, en grises. Primero como viene (rápido); si no, con MuPDF (JBIG2, CCITT, JPX, CMYK…)."""
+    try:
+        g = cv2.imdecode(np.frombuffer(d.extract_image(xref)['image'], np.uint8), cv2.IMREAD_GRAYSCALE)
+        if g is not None and g.size:
+            return g
+    except Exception:
+        pass
+    try:
+        pix = pymupdf.Pixmap(d, xref)
+        if pix.alpha:
+            pix = pymupdf.Pixmap(pix, 0)
+        if pix.n != 1:
+            pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
+    except Exception:
+        return None
+
+
+def hoja(d, i):
+    """La hoja i como imagen en grises a 300 ppp (0 = tinta), tal como se ve, y cómo se va a mostrar:
+      'directa'  la imagen original de la hoja, sin recomprimir (y sin la capa de OCR vieja que tuviera);
+      'forma'    la hoja original entera (varias imágenes, texto encima…), también sin recomprimir;
+      'dibujada' la hoja dibujada de nuevo y comprimida (solo si trae una capa de OCR vieja y no es una sola imagen)."""
+    pg = d[i]
+    ims = pg.get_images(full=True)
+    vis, inv = _letras(pg)
+    if len(ims) == 1 and not ims[0][1] and vis <= 40:
+        try:
+            xref = ims[0][0]
+            q = _cuartos(pg, xref)
+            g = _decodificar(d, xref) if q else None
+            if g is not None:
+                k, (ancho_pt, alto_pt), caja_ = q
+                Hs, Ws = g.shape
+                pix = pg.get_pixmap(dpi=36, colorspace=pymupdf.csGRAY)
+                v = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+                s1, s2 = _parecido(np.rot90(g, k), v), _parecido(np.rot90(g, k + 2), v)
+                if abs(s1) + .05 >= abs(s2) and v.mean() > 90:
+                    bn = d.xref_get_key(xref, 'BitsPerComponent')[1] == '1' or d.xref_get_key(xref, 'ImageMask')[1] == 'true'
+                    directa = dict(Ws=Ws, Hs=Hs, k=k, esc=1.0, ox=0, oy=0, xref=xref)
+                    g = np.ascontiguousarray(np.rot90(g, k))
+                    dpi = (Ws / ancho_pt + Hs / alto_pt) * 36
+                    if abs(dpi - DPI) > 6:                                     # el análisis se hace siempre a 300 ppp
+                        f = DPI / dpi
+                        directa['esc'] = f
+                        g = cv2.resize(g, None, fx=f, fy=f, interpolation=cv2.INTER_AREA if f < 1 else cv2.INTER_CUBIC)
+                    # solo la parte de la imagen que se ve en la hoja (algunas imágenes se pasan del borde)
+                    Ri = caja_ * pg.rotation_matrix
+                    gH, gW = g.shape
+                    sx, sy = gW / Ri.width, gH / Ri.height
+                    x0, y0 = int(round(max(0, -Ri.x0) * sx)), int(round(max(0, -Ri.y0) * sy))
+                    x1 = int(round(min(Ri.width, pg.rect.width - Ri.x0) * sx))
+                    y1 = int(round(min(Ri.height, pg.rect.height - Ri.y0) * sy))
+                    if x1 - x0 < gW * .5 or y1 - y0 < gH * .5:
+                        raise ValueError('la imagen casi no se ve')
+                    g = np.ascontiguousarray(g[y0:y1, x0:x1])
+                    directa.update(ox=x0, oy=y0)
+                    s1 = _parecido(g, v)
+                    if abs(s1) < .5:
+                        raise ValueError('no coincide con lo que se ve')
+                    if s1 < 0:
+                        g = 255 - g                                            # guardada al revés (se ve bien igual)
+                    if bn:
+                        g = np.where(g < 128, 0, 255).astype(np.uint8)
+                    if (g < 128).mean() > .5:                                  # negativo de verdad: mejor de otra forma
+                        raise ValueError('negativo')
+                    return dict(img=g, bn=bn, directa=directa, modo='directa')
+        except Exception:
+            pass
+    pix = pg.get_pixmap(dpi=DPI, colorspace=pymupdf.csGRAY)
+    g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
+    if g.mean() < 110:
+        g = 255 - g
+    bn = float(((g < 40) | (g > 215)).mean()) > .97
+    return dict(img=np.where(g < 128, 0, 255).astype(np.uint8) if bn else g, bn=bn, directa=None,
+                modo='dibujada' if inv > 40 else 'forma', pts=(pg.rect.width, pg.rect.height))
+
+
+# ---------------------------------------------------------------- 2. al derecho (páginas escaneadas giradas)
+def _osd(g, dpi, tmp):
+    f = os.path.join(tmp, f'osd_{os.getpid()}_{id(g)}_{dpi}.png')
+    cv2.imwrite(f, g)
+    try:
+        r = subprocess.run(['tesseract', f, '-', '--psm', '0', '--dpi', str(dpi)], capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired:
+        return 0, 0.0
+    finally:
+        try:
+            os.unlink(f)
+        except OSError:
+            pass
+    m = re.search(r'Rotate: (\d+)', r.stdout)
+    c = re.search(r'Orientation confidence: ([\d.]+)', r.stdout)
+    return (int(m.group(1)) if m else 0), (float(c.group(1)) if c else 0.0)
+
+
+def orientacion(g, tmp):
+    """Grados (sentido horario) que hay que girar la hoja para que el texto quede al derecho: 0, 90, 180 o 270.
+    Solo se gira con mucha seguridad: dos lecturas (a 150 y a 300 ppp) tienen que coincidir."""
+    if (g < 128).mean() < .004:
+        return 0
+    chica = cv2.resize(g, None, fx=.5, fy=.5, interpolation=cv2.INTER_AREA)
+    rot, conf = _osd(chica, DPI // 2, tmp)
+    if rot not in (90, 180, 270) or conf < (6 if rot == 180 else 4):
+        return 0
+    rot2, conf2 = _osd(g, DPI, tmp)
+    return rot if rot2 == rot and conf2 >= 2.5 else 0
+
+
+CUARTOS = {0: 0, 90: 3, 180: 2, 270: 1}       # giro horario en grados -> cuartos de vuelta de np.rot90
+
+
+# ---------------------------------------------------------------- 3. hoja doble: el lomo
+def lomo(g):
+    """(columna por donde cortar una hoja doble o None, hay texto de los dos lados). El lomo es una franja en el
+    centro sin texto: blanca, con una raya fina (el canto) o con la sombra oscura del libro abierto. Se corta por
+    el medio de esa franja."""
+    h, w = g.shape
+    if w < h * 1.15:
+        return None, False
+    col = (g[int(h * .08):int(h * .92)] < 128).mean(0)
+    z0, z1 = int(w * .33), int(w * .67)
+    franja = (col[z0:z1] < .003) | (col[z0:z1] > .6)
+    tramos, ini = [], None
+    for k, b in enumerate(list(franja) + [False]):
+        if b and ini is None:
+            ini = k
+        if not b and ini is not None:
+            if k - ini > w * .006:
+                tramos.append((z0 + ini, z0 + k))
+            ini = None
+    if not tramos:
+        return None, False
+    cand = []
+    for a, b in zip(tramos, tramos[1:]):                                     # dos tramos separados por una raya fina
+        if b[0] - a[1] < .015 * w:
+            cand.append(((a[1] - a[0]) + (b[1] - b[0]), (a[0] + b[1]) // 2))
+    for a in tramos:
+        cand.append((a[1] - a[0], (a[0] + a[1]) // 2))
+    ancho, x = max(cand)
+    if ancho < .03 * w:
+        return None, False
+    izq, der = col[int(w * .05):x].mean(), col[x:int(w * .95)].mean()
+    return x, min(izq, der) > .004
+
+
+# ---------------------------------------------------------------- 4. derecha (enderezar unos grados)
+def angulo(g):
+    s = 1200 / max(g.shape)
+    b = (cv2.resize(g, None, fx=s, fy=s, interpolation=cv2.INTER_AREA) < 140).astype(np.uint8)
+    if b.sum() < 300:
+        return 0.0
+
+    def puntaje(a):
+        M = cv2.getRotationMatrix2D((b.shape[1] / 2, b.shape[0] / 2), a, 1)
+        p = cv2.warpAffine(b, M, (b.shape[1], b.shape[0]), flags=cv2.INTER_NEAREST).sum(1).astype(float)
+        return ((p[1:] - p[:-1]) ** 2).sum()
+    gruesa = max(np.arange(-5, 5.01, .5), key=puntaje)
+    a = float(max(np.arange(gruesa - .5, gruesa + .51, .1), key=puntaje))
+    return 0.0 if abs(a) < .15 or abs(a) > 4.9 else round(a, 2)
+
+
+def matriz_giro(w, h, a):
+    return cv2.getRotationMatrix2D((w / 2, h / 2), a, 1) if a else np.array([[1, 0, 0], [0, 1, 0]], float)
+
+
+def girar(g, a, bn, blanco=255):
+    if not a:
+        return g
+    r = cv2.warpAffine(g, matriz_giro(g.shape[1], g.shape[0], a), (g.shape[1], g.shape[0]), flags=cv2.INTER_CUBIC,
+                       borderValue=blanco if g.ndim == 2 else (blanco,) * 3)
+    return np.where(r < 128, 0, 255).astype(np.uint8) if bn else r
+
+
+# ---------------------------------------------------------------- 5. caja de contenido y páginas en blanco
+def caja(g):
+    """Caja que encierra todo el contenido (texto, figuras, número de página). No cuentan las motas sueltas ni lo
+    que está pegado al borde y es angosto y macizo: rayas del vidrio, sombra del lomo, bordes negros de fotocopia."""
+    h, w = g.shape
+    s = 4
+    tinta = cv2.resize((g < 128).astype(np.uint8) * 255, (max(1, w // s), max(1, h // s)), interpolation=cv2.INTER_AREA) > 8
+    m = cv2.dilate(tinta.astype(np.uint8), np.ones((7, 7), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, 8)
+    H, W = m.shape
+    x0 = y0 = 10 ** 9
+    x1 = y1 = -1
+    for i in range(1, n):
+        x, y, bw, bh, a = st[i]
+        if a < .0003 * W * H:
+            continue                                                          # mota
+        cx = x + bw / 2
+        if bh > .3 * H and bw < .06 * W and (cx < .18 * W or cx > .82 * W):
+            nucleo = tinta[y + 3:y + bh - 3, x + 3:x + bw - 3]
+            if nucleo.size and nucleo.shape[1] >= 3 and nucleo.mean() > .6:
+                continue                                                      # sombra del lomo o borde de la hoja
+        if x <= 1 or y <= 1 or x + bw >= W - 1 or y + bh >= H - 1:
+            denso = tinta[y:y + bh, x:x + bw].mean() > .5
+            if (bh > .3 * H and bw < .04 * W) or (bw > .3 * W and bh < .04 * H):
+                continue                                                      # raya fina pegada al borde
+            if denso and ((bh > .3 * H and bw < .12 * W) or (bw > .3 * W and bh < .12 * H)):
+                continue                                                      # franja oscura pegada al borde
+        x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x + bw), max(y1, y + bh)
+    if x1 < 0:
+        return None
+    return (int(max(0, x0 * s)), int(max(0, y0 * s)), int(min(w, x1 * s)), int(min(h, y1 * s)))
+
+
+def en_blanco(g):
+    """True si la página no tiene contenido: ni un arranque de palabra (tres letras seguidas en un renglón) ni una
+    figura ni una letra grande. Las motas, las rayas del fotocopiado y las manchas sueltas no son contenido.
+    Ante la duda la página se conserva."""
+    t = (g < 128).astype(np.uint8)
+    k, lab, st, _ = cv2.connectedComponentsWithStats(t, 8)
+    comp = st[1:]
+    if any(a >= 3000 and w >= 40 and h >= 40 for x, y, w, h, a in comp):
+        return False                                                          # figura
+    if any(h >= 45 and a >= 300 and a / (w * h) >= .25 and w >= 12 for x, y, w, h, a in comp):
+        return False                                                          # letra o número grande
+    L = sorted((x, y, w, h) for x, y, w, h, a in comp if 10 <= h <= 200 and 3 <= w <= 400 and a >= 20 and a / (w * h) >= .15)
+    if len(L) >= 12:
+        return False
+    for i, (x, y, w, h) in enumerate(L):
+        seg, ux, uy, uw, uh = 1, x, y, w, h
+        for (x2, y2, w2, h2) in L[i + 1:]:
+            if x2 - (ux + uw) > 1.5 * max(uh, h2):
+                break
+            if min(uy + uh, y2 + h2) - max(uy, y2) >= .5 * min(uh, h2):
+                seg, ux, uy, uw, uh = seg + 1, x2, y2, w2, h2
+                if seg >= 3:
+                    return False
+    return True
+
+
+def papel(pg, rot, xa, xb, ancho):
+    """Color del papel de esta parte de la hoja (None si es blanco o no se puede saber)."""
+    pix = pg.get_pixmap(dpi=36, colorspace=pymupdf.csRGB)
+    im = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
+    if rot:
+        im = np.rot90(im, CUARTOS[rot])
+    a, b = int(xa / ancho * im.shape[1]), int(xb / ancho * im.shape[1])
+    im = im[:, a:max(a + 1, b)].reshape(-1, 3)
+    if im.shape[0] < 100 or im.mean() < 120:
+        return None
+    c = np.percentile(im, 85, axis=0)                    # el papel es lo más claro (el texto, a esta escala, es gris)
+    return None if c.min() >= 236 else tuple(round(float(x) / 255, 3) for x in c)
+
+
+# ---------------------------------------------------------------- 6. primera y segunda pasada: la geometría
+def _primera(g, tmp):
+    rot = orientacion(g, tmp)
+    if rot:
+        g = np.rot90(g, CUARTOS[rot])
+    x, dos = lomo(g)
+    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15
+
+
+def medir(origen, tmp, hilos=HILOS):
+    """Geometría de cada página nueva: de qué hoja sale, giro, corte, enderezado y caja de contenido. Guarda la
+    caja recortada de cada página (en grises) para armar después la capa de texto y la comprobación."""
+    d = pymupdf.open(origen)
+    if d.needs_pass:
+        raise ValueError('el PDF tiene contraseña')
+    n = len(d)
+    inf = dict(hojas=n, dobles=0, giradas=0, enderezadas=0, en_blanco=[], angulo_max=0.0, dibujadas=0)
+    # pasada 1: al derecho y lomo, hoja por hoja (lo lento, el OCR de orientación, en paralelo)
+    p1 = [None] * n
+    with cf.ThreadPoolExecutor(hilos) as ex:
+        vuelo = {}
+        for i in range(n):
+            vuelo[ex.submit(_primera, hoja(d, i)['img'], tmp)] = i
+            if len(vuelo) >= hilos * 2:
+                hecho, _ = cf.wait(list(vuelo), return_when=cf.FIRST_COMPLETED)
+                for f in hecho:
+                    p1[vuelo.pop(f)] = f.result()
+        for f in cf.as_completed(list(vuelo)):
+            p1[vuelo.pop(f)] = f.result()
+    apaisadas = sum(1 for r in p1 if r[3])
+    con_lomo = sum(1 for r in p1 if r[1] is not None and r[2])                # lomo y texto de los dos lados
+    dividir = con_lomo >= 1 and con_lomo >= .5 * apaisadas                    # un libro abierto, no unas diapositivas
+    # pasada 2: cortar, enderezar y medir cada página
+    pags, num = [], 0
+    for i in range(n):
+        rot, x, _, _ = p1[i]
+        h = hoja(d, i)
+        g = h['img']
+        visto = (g.shape[1], g.shape[0])
+        if rot:
+            g = np.ascontiguousarray(np.rot90(g, CUARTOS[rot]))
+            inf['giradas'] += 1
+            if h['directa']:
+                h['directa']['k'] = (h['directa']['k'] + CUARTOS[rot]) % 4
+        cortes = [(0, g.shape[1])] if (x is None or not dividir) else [(0, x), (x, g.shape[1])]
+        inf['dobles'] += len(cortes) == 2
+        for xa, xb in cortes:
+            num += 1                                                          # número de página antes de quitar blancas
+            p = np.ascontiguousarray(g[:, xa:xb])
+            a = angulo(p)
+            p = girar(p, a, h['bn'])
+            c = caja(p)
+            if c is None or en_blanco(p):
+                inf['en_blanco'].append(num)
+                continue
+            if a:
+                inf['enderezadas'] += 1
+                inf['angulo_max'] = max(inf['angulo_max'], abs(a))
+            fondo = None
+            try:
+                fondo = papel(d[i], rot, xa, xb, g.shape[1]) if h['modo'] != 'dibujada' else None
+            except Exception:
+                pass
+            rec = os.path.join(tmp, f'c{len(pags):05d}.png')
+            cv2.imwrite(rec, p[c[1]:c[3], c[0]:c[2]])
+            pags.append(dict(n=num, hoja=i, rot=rot, xa=xa, xb=xb, alto=g.shape[0], ang=a, caja=c, bn=h['bn'],
+                             directa=dict(h['directa']) if h['directa'] else None, modo=h['modo'], visto=visto,
+                             pts=h.get('pts'), papel=fondo, rec=rec))
+            inf['dibujadas'] += h['modo'] == 'dibujada'
+            inf['formas'] = inf.get('formas', 0) + (h['modo'] == 'forma')
+    d.close()
+    return pags, inf
+
+
+def lienzo(pags):
+    """Todas las páginas del mismo tamaño (las tablas apaisadas que no entran, en una hoja acostada). El contenido va
+    centrado a lo ancho y arriba; si en el original empezaba bastante más abajo (comienzo de capítulo), conserva
+    esa bajada."""
+    def grupo(p):                                    # apaisada: la hoja y lo que tiene adentro son más anchos que altos
+        x0, y0, x1, y1 = p['caja']
+        return 'L' if (p['xb'] - p['xa']) > p['alto'] * 1.15 and (x1 - x0) > (y1 - y0) else 'P'
+    grupos = {}
+    for p in pags:
+        grupos.setdefault(grupo(p), []).append(p)
+    medidas = {}
+    for gr, ps in grupos.items():
+        an = np.array([p['caja'][2] - p['caja'][0] for p in ps])
+        al = np.array([p['caja'][3] - p['caja'][1] for p in ps])
+        medidas[gr] = (int(np.percentile(an, 97)) + 2 * MARGEN, int(np.percentile(al, 97)) + ARRIBA + MARGEN,
+                       float(np.median([p['caja'][1] for p in ps])))
+    principal = max(grupos, key=lambda gr: len(grupos[gr]))
+    for p in pags:
+        W, H, med = medidas[grupo(p)]
+        x0, y0, x1, y1 = p['caja']
+        cw, ch = x1 - x0, y1 - y0
+        f = min(1.0, (W - 2 * MARGEN) / cw, (H - ARRIBA - MARGEN) / ch)
+        Wp, Hp = W, H
+        if cw > ch and W < H:                                                 # contenido apaisado en hoja vertical
+            f2 = min(1.0, (H - 2 * MARGEN) / cw, (W - ARRIBA - MARGEN) / ch)
+            if f2 > f + .1:
+                f, Wp, Hp = f2, H, W
+        w, h = int(round(cw * f)), int(round(ch * f))
+        baja = y0 - med if (Wp, Hp) == (W, H) else 0
+        dy = ARRIBA + (int(baja) if baja > .04 * p['alto'] else 0)
+        p.update(f=f, W=Wp, H=Hp, dx=(Wp - w) // 2, dy=max(ARRIBA, min(dy, Hp - MARGEN - h)), w=w, h=h)
+    return medidas[principal][:2]
+
+
+# ---------------------------------------------------------------- 7. el PDF
+def _capa(png, base, idioma):
+    subprocess.run(['tesseract', png, base, '-l', idioma, '--dpi', str(DPI), '-c', 'textonly_pdf=1', 'pdf'],
+                   capture_output=True, check=True, timeout=600)
+    return base + '.pdf'
+
+
+def _fiel(out, pg, xref, p):
+    """Muestra en la página nueva la imagen ORIGINAL (sin recomprimir): girada, cortada y ubicada con una matriz."""
+    d = p['directa']
+    Ws, Hs, k, e = d['Ws'], d['Hs'], d['k'], d['esc']
+    s = 72 / DPI
+    Hpt = p['H'] * s
+    T = lambda x, y: np.array([[1, 0, x], [0, 1, y], [0, 0, 1]], float)
+    A1 = np.array([[Ws, 0, 0], [0, -Hs, Hs], [0, 0, 1]], float)                   # cuadrado unidad -> píxel guardado
+    A2 = np.array({0: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 1: [[0, 1, 0], [-1, 0, Ws], [0, 0, 1]],
+                   2: [[-1, 0, Ws], [0, -1, Hs], [0, 0, 1]], 3: [[0, -1, Hs], [1, 0, 0], [0, 0, 1]]}[k], float)  # -> como se ve
+    A3 = np.array([[e, 0, -d.get('ox', 0)], [0, e, -d.get('oy', 0)], [0, 0, 1]], float)   # -> 300 ppp, solo lo visible
+    A5 = np.vstack([matriz_giro(p['xb'] - p['xa'], p['alto'], p['ang']), [0, 0, 1]])
+    x0, y0, x1, y1 = p['caja']
+    B = (np.array([[s, 0, 0], [0, -s, Hpt], [0, 0, 1]], float) @ T(p['dx'], p['dy']) @ np.diag([p['f'], p['f'], 1.0])
+         @ T(-x0, -y0) @ A5 @ T(-p['xa'], 0))
+    A = B @ A3 @ A2 @ A1
+    num = lambda v: ('%.5f' % v).rstrip('0').rstrip('.') or '0'
+    q = [B @ np.array([x, y, 1.0]) for x, y in ((p['xa'], 0), (p['xb'], 0), (p['xb'], p['alto']), (p['xa'], p['alto']))]
+    pg.insert_image(pg.rect, xref=xref)
+    cx = pg.get_contents()[-1]
+    nombre = re.search(rb'/(\S+)\s+Do', out.xref_stream(cx)).group(1).decode()
+    cont = ('q %s %s %s %s re W n ' % (num(p['dx'] * s), num(Hpt - (p['dy'] + p['h']) * s), num(p['w'] * s), num(p['h'] * s))
+            + ' '.join('%s %s %s' % (num(v[0]), num(v[1]), 'm' if j == 0 else 'l') for j, v in enumerate(q)) + ' h W n '
+            + '0 g %s cm /%s Do Q' % (' '.join(num(v) for v in (A[0, 0], A[1, 0], A[0, 1], A[1, 1], A[0, 2], A[1, 2])), nombre))
+    out.update_stream(cx, cont.encode())
+
+
+def _matriz_final(p):
+    """Matriz (para vectores columna) que lleva píxeles del análisis (hoja ya al derecho, 300 ppp) a la página nueva."""
+    s = 72 / DPI
+    T = lambda x, y: np.array([[1, 0, x], [0, 1, y], [0, 0, 1]], float)
+    A5 = np.vstack([matriz_giro(p['xb'] - p['xa'], p['alto'], p['ang']), [0, 0, 1]])
+    x0, y0 = p['caja'][:2]
+    return (np.array([[s, 0, 0], [0, -s, p['H'] * s], [0, 0, 1]], float) @ T(p['dx'], p['dy'])
+            @ np.diag([p['f'], p['f'], 1.0]) @ T(-x0, -y0) @ A5 @ T(-p['xa'], 0))
+
+
+def _cuarto(k, W, H):
+    """Matriz de np.rot90(imagen, k) para una imagen de W x H."""
+    return np.array({0: [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 1: [[0, 1, 0], [-1, 0, W], [0, 0, 1]],
+                     2: [[-1, 0, W], [0, -1, H], [0, 0, 1]], 3: [[0, -1, H], [1, 0, 0], [0, 0, 1]]}[k % 4], float)
+
+
+def _recortes(p, B):
+    """Recorte a la caja de contenido y a la mitad de la hoja que le toca a esta página (operadores PDF)."""
+    s = 72 / DPI
+    num = lambda v: ('%.5f' % v).rstrip('0').rstrip('.') or '0'
+    q = [B @ np.array([x, y, 1.0]) for x, y in ((p['xa'], 0), (p['xb'], 0), (p['xb'], p['alto']), (p['xa'], p['alto']))]
+    return ('q %s %s %s %s re W n ' % (num(p['dx'] * s), num(p['H'] * s - (p['dy'] + p['h']) * s), num(p['w'] * s), num(p['h'] * s))
+            + ' '.join('%s %s %s' % (num(v[0]), num(v[1]), 'm' if j == 0 else 'l') for j, v in enumerate(q)) + ' h W n '), num
+
+
+def _sin_giro(src, i, cache):
+    """La hoja i en un documento aparte y sin su giro: show_pdf_page la reproduce exacta solo sin giro."""
+    if i not in cache:
+        t = pymupdf.open()
+        t.insert_pdf(src, from_page=i, to_page=i)
+        giro = t[0].rotation
+        t[0].set_rotation(0)
+        cache.clear()
+        cache[i] = (t, giro, (t[0].rect.width, t[0].rect.height))
+    return cache[i]
+
+
+def _forma(out, pg, src, p, cache):
+    """Muestra la hoja ORIGINAL entera (todas sus imágenes y trazos, sin recomprimir) como una forma, ubicada con
+    una matriz. PyMuPDF la mete con show_pdf_page (sin giro) en un rectángulo proporcional; después se cambia el
+    dibujo de la página por el propio: los recortes y la matriz que hace falta."""
+    t_doc, giro, (Uw, Uh) = _sin_giro(src, p['hoja'], cache)
+    t = min(1.0, pg.rect.width / Uw, pg.rect.height / Uh)
+    pg.show_pdf_page(pymupdf.Rect(0, 0, Uw * t, Uh * t), t_doc, 0, keep_proportion=False)
+    cx = pg.get_contents()[-1]
+    nombre = re.search(rb'/(\S+)\s+Do', out.xref_stream(cx)).group(1).decode()
+    Hf = pg.rect.height
+    k = DPI / 72
+    S_inv = np.array([[1 / t, 0, 0], [0, -1 / t, Hf / t], [0, 0, 1]], float)    # página nueva -> puntos sin giro
+    P = _cuarto(CUARTOS[giro % 360], Uw * k, Uh * k) @ np.diag([k, k, 1.0])   # -> píxeles de la hoja vista
+    R = _cuarto(CUARTOS[p['rot']], *p['visto'])                                    # al derecho
+    B = _matriz_final(p)
+    C = B @ R @ P @ S_inv
+    rec, num = _recortes(p, B)
+    out.update_stream(cx, (rec + '%s cm /%s Do Q' % (' '.join(num(v) for v in (C[0, 0], C[1, 0], C[0, 1], C[1, 1], C[0, 2], C[1, 2])), nombre)).encode())
+
+
+def _dibujada(src, p, base, calidad):
+    """Camino de reserva: la hoja se dibuja de nuevo (en color si tiene color) y se comprime. Devuelve el PDF de una página."""
+    pg = src[p['hoja']]
+    pix = pg.get_pixmap(dpi=DPI, colorspace=pymupdf.csRGB)
+    im = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
+    if im.mean() < 110:
+        im = 255 - im
+    if p['rot']:
+        im = np.rot90(im, CUARTOS[p['rot']])
+    im = girar(np.ascontiguousarray(im[:, p['xa']:p['xb']]), p['ang'], False)
+    x0, y0, x1, y1 = p['caja']
+    rec = im[y0:y1, x0:x1]
+    if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
+        rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA)
+    lienzo_ = np.full((p['H'], p['W'], 3), 255, np.uint8)
+    lienzo_[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
+    hsv = cv2.cvtColor(cv2.resize(rec, None, fx=.25, fy=.25, interpolation=cv2.INTER_AREA), cv2.COLOR_RGB2HSV)
+    color = float((hsv[..., 1] > 60).mean()) > .02
+    gris = cv2.cvtColor(lienzo_, cv2.COLOR_RGB2GRAY)
+    if p['bn'] and not color:
+        Image.fromarray(np.where(gris < 128, 0, 255).astype(np.uint8)).convert('1').save(base + '.tif', compression='group4', dpi=(DPI, DPI))
+        img = base + '.tif'
+    else:
+        esc = 200 / DPI
+        chica = cv2.resize(lienzo_ if color else gris, None, fx=esc, fy=esc, interpolation=cv2.INTER_AREA)
+        Image.fromarray(chica).save(base + '.jpg', quality=calidad, optimize=False, dpi=(200, 200))
+        img = base + '.jpg'
+    tam = (p['W'] * 72 / DPI, p['H'] * 72 / DPI)
+    return img2pdf.convert(img, layout_fun=img2pdf.get_layout_fun(tam))
+
+
+def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=HILOS, calidad=70):
+    src = pymupdf.open(origen)
+    out = pymupdf.open()
+    n0 = 0
+    if any(p['modo'] == 'directa' for p in pags):
+        out.insert_pdf(src)                                    # las hojas originales, con sus imágenes tal cual
+        n0 = len(out)
+    minis, capas, cache = [], [], {}
+    with cf.ThreadPoolExecutor(hilos) as ex:
+        for k, p in enumerate(pags):
+            rec = cv2.imread(p['rec'], cv2.IMREAD_GRAYSCALE)
+            if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
+                rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA)
+                if p['bn']:
+                    rec = np.where(rec < 128, 0, 255).astype(np.uint8)
+            claro = int(round(255 * (.299 * p['papel'][0] + .587 * p['papel'][1] + .114 * p['papel'][2]))) if p.get('papel') else 255
+            im = np.full((p['H'], p['W']), claro, np.uint8)
+            im[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
+            base = os.path.join(tmp, f'p{k:05d}')
+            cv2.imwrite(base + '.png', im)
+            capas.append(ex.submit(_capa, base + '.png', base, idioma) if idioma else None)
+            minis.append(cv2.resize(im, (max(1, p['W'] // 8), max(1, p['H'] // 8)), interpolation=cv2.INTER_AREA))
+            pg = out.new_page(width=p['W'] * 72 / DPI, height=p['H'] * 72 / DPI)
+            if p.get('papel') and p['modo'] != 'dibujada':
+                pg.draw_rect(pg.rect, color=None, fill=p['papel'], width=0)
+            if p['modo'] == 'directa':
+                _fiel(out, pg, out[p['hoja']].get_images(full=True)[0][0], p)
+            elif p['modo'] == 'forma':
+                _forma(out, pg, src, p, cache)
+            else:
+                una = pymupdf.open('pdf', _dibujada(src, p, base + 'd', calidad))
+                pg.show_pdf_page(pg.rect, una, 0)
+        palabras = []
+        for k, t in enumerate(capas):
+            pg = out[n0 + k]
+            if t is not None:
+                capa = pymupdf.open(t.result())
+                palabras.append(len(capa[0].get_text('words')))
+                pg.show_pdf_page(pg.rect, capa, 0, overlay=True)
+            else:
+                palabras.append(0)
+            pg.insert_text((MARGEN * 72 / DPI, 52 * 72 / DPI), MARCA, fontsize=7, fontname='helv', color=NARANJA)
+    if n0:
+        out.delete_pages(0, n0 - 1)
+    out.set_metadata({'title': titulo, 'author': autor, 'creator': 'EDI Psicología UBA - Apuntes digitales',
+                      'producer': f'edi-apuntes-texto (programa {PROGRAMA}: escaneo mejorado)'})
+    # marcadores del original, llevados a las páginas nuevas
+    try:
+        toc = src.get_toc()
+        if toc:
+            primera = {}
+            for k, p in enumerate(pags):
+                primera.setdefault(p['hoja'] + 1, k + 1)
+            nuevo = []
+            for niv, tit, pag in toc:
+                destino_ = next((primera[h] for h in range(max(1, pag), len(src) + 1) if h in primera), None)
+                if destino_:
+                    nuevo.append([niv, tit, destino_])
+            if nuevo and nuevo[0][0] == 1:
+                out.set_toc(nuevo)
+    except Exception:
+        pass
+    src.close()
+    out.save(destino, garbage=4, deflate=True)
+    out.close()
+    return palabras, minis
+
+
+def comprobar(destino, minis, tmp, muestra_osd=8):
+    """Dibuja cada página del PDF terminado y la compara con la que debía salir; además mira con el OCR de
+    orientación unas cuantas páginas con texto: ninguna tiene que haber quedado girada."""
+    d = pymupdf.open(destino)
+    peor, giradas, vistas = (1.0, 0), [], 0
+    for k, m in enumerate(minis):
+        z = DPI / 8 / 72
+        pix = d[k].get_pixmap(matrix=pymupdf.Matrix(z, z), colorspace=pymupdf.csGRAY)
+        v = cv2.resize(np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w), (m.shape[1], m.shape[0]), interpolation=cv2.INTER_AREA)
+        a, b = 255.0 - cv2.GaussianBlur(m, (5, 5), 0), 255.0 - cv2.GaussianBlur(v, (5, 5), 0)
+        (dx, dy), _ = cv2.phaseCorrelate(a.astype(np.float32), b.astype(np.float32))
+        if abs(dx) <= 2 and abs(dy) <= 2:             # corrimientos de menos de 1,5 mm no cuentan (redondeos)
+            b = cv2.warpAffine(b.astype(np.float32), np.float32([[1, 0, -dx], [0, 1, -dy]]), (b.shape[1], b.shape[0]),
+                               borderMode=cv2.BORDER_REPLICATE)
+        a -= a.mean()
+        b -= b.mean()
+        s = float((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-6))
+        if s < peor[0]:
+            peor = (round(s, 3), k + 1)
+    paso = max(1, len(minis) // muestra_osd)
+    for k in range(0, len(minis), paso):
+        if vistas >= muestra_osd:
+            break
+        pix = d[k].get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+        g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+        if (g < 128).mean() < .02:
+            continue
+        vistas += 1
+        rot, conf = _osd(g, 150, tmp)
+        if rot and conf >= 5:
+            giradas.append(k + 1)
+    d.close()
+    return peor, giradas
+
+
+def mejorar(origen, destino, idioma='spa', titulo='', autor='', hilos=HILOS):
+    """Arma el escaneo mejorado. Devuelve lo que se hizo; si algo no está bien, 'problema' dice qué y el archivo
+    nuevo no se tiene que usar."""
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        pags, inf = medir(origen, tmp, hilos)
+        if not pags:
+            return dict(inf, problema='todas las páginas parecen en blanco')
+        lienzo(pags)
+        palabras, minis = armar(origen, pags, destino, tmp, idioma, titulo, autor, hilos)
+        antes, despues = os.path.getsize(origen), os.path.getsize(destino)
+        if inf['dibujadas'] and despues > 1.6 * antes and despues > 3 << 20:   # lo dibujado pesa de más: más comprimido
+            palabras, minis = armar(origen, pags, destino, tmp, idioma, titulo, autor, hilos, calidad=50)
+            despues = os.path.getsize(destino)
+        peor, giradas = comprobar(destino, minis, tmp)
+    problema = ''
+    if peor[0] < UMBRAL_PARECIDO:
+        problema = f'la página {peor[1]} no salió como debía (parecido {peor[0]})'
+    elif giradas:
+        problema = 'quedaron páginas giradas: ' + ', '.join(map(str, giradas))
+    elif despues > 2.2 * antes and despues > 5 << 20:
+        problema = f'pesa demasiado: {despues >> 20} MB (el original, {antes >> 20} MB)'
+    a = np.array([p['W'] for p in pags])
+    inf.update(paginas=len(pags), quitadas_en_blanco=len(inf['en_blanco']), en_blanco=inf['en_blanco'][:30],
+               sin_recomprimir=sum(1 for p in pags if p['modo'] != 'dibujada'), achicadas=sum(1 for p in pags if p['f'] < .999),
+               acostadas=int((a != np.bincount(a).argmax()).sum()), sin_texto=sum(1 for n in palabras if n == 0),
+               palabras=int(sum(palabras)), parecido_peor=peor[0], pagina_peor=peor[1], kb_antes=antes >> 10,
+               kb_despues=despues >> 10, segundos=round(time.time() - t0, 1), problema=problema)
+    return inf
+
+
+def resumen(inf):
+    """Una línea para la columna «Detalle»."""
+    partes = [f"{inf.get('paginas', 0)} págs. de {inf.get('hojas', 0)} hojas"]
+    if inf.get('dobles'):
+        partes.append(f"{inf['dobles']} dobles separadas")
+    if inf.get('giradas'):
+        partes.append(f"{inf['giradas']} al derecho")
+    if inf.get('enderezadas'):
+        partes.append(f"{inf['enderezadas']} enderezadas")
+    if inf.get('quitadas_en_blanco'):
+        partes.append(f"{inf['quitadas_en_blanco']} en blanco quitadas")
+    if inf.get('dibujadas'):
+        partes.append(f"{inf['dibujadas']} redibujadas")
+    if inf.get('acostadas'):
+        partes.append(f"{inf['acostadas']} apaisadas")
+    return 'escaneo mejorado: ' + ', '.join(partes)
+
+
+def contacto(pdf, salida, maximo=24, ancho=300):
+    """Hoja de contacto (miniaturas numeradas) para mirar un PDF de un vistazo."""
+    d = pymupdf.open(pdf)
+    idx = list(range(len(d)))
+    if len(idx) > maximo:
+        paso = len(idx) / maximo
+        idx = sorted(set(int(i * paso) for i in range(maximo)))
+    th = []
+    for i in idx:
+        pix = d[i].get_pixmap(dpi=40, colorspace=pymupdf.csRGB)
+        im = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w, 3)
+        f = ancho / im.shape[1]
+        im = cv2.resize(im, (ancho, max(1, int(im.shape[0] * f))), interpolation=cv2.INTER_AREA)
+        im = cv2.copyMakeBorder(im, 22, 4, 4, 4, cv2.BORDER_CONSTANT, value=(235, 235, 235))
+        cv2.putText(im, str(i + 1), (6, 17), cv2.FONT_HERSHEY_SIMPLEX, .55, (40, 40, 40), 1, cv2.LINE_AA)
+        th.append(im)
+    alto = max(t.shape[0] for t in th)
+    th = [cv2.copyMakeBorder(t, 0, alto - t.shape[0], 0, 0, cv2.BORDER_CONSTANT, value=(255, 255, 255)) for t in th]
+    cols = 6
+    filas = [np.hstack(th[k:k + cols] + [np.full_like(th[0], 255)] * (cols - len(th[k:k + cols]))) for k in range(0, len(th), cols)]
+    cv2.imwrite(salida, cv2.cvtColor(np.vstack(filas), cv2.COLOR_RGB2BGR))

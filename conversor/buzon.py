@@ -4,6 +4,7 @@ Las máquinas de GitHub no tienen cuenta de Google: bajan cada PDF por su enlace
 están compartidos con enlace) y le entregan los resultados al buzón, que los guarda en el Drive del EDI.
 """
 import base64
+import hashlib
 import os
 import time
 
@@ -34,8 +35,11 @@ def _pedir(datos, intentos=4):
     raise RuntimeError('el buzón no respondió')
 
 
-def pendientes(modo='normal'):
-    return _pedir({'accion': 'pendientes', 'modo': modo})['lista']
+def pendientes(modo='normal', claves=None):
+    datos = {'accion': 'pendientes', 'modo': modo}
+    if claves:
+        datos['claves'] = list(claves)
+    return _pedir(datos)['lista']
 
 
 def estado(id_, estado_, **extra):
@@ -116,3 +120,77 @@ def bajar(id_, destino):
     with open(destino, 'wb') as f:
         f.write(base64.b64decode(j['datos']))
     return True
+
+
+# ---------------------------------------------------------------- programa 3: escaneo mejorado (21/12/2026)
+TROZO = 16 << 20                                   # el buzón entrega el original de a 16 MB
+
+
+def nota(id_, detalle):
+    """Anota algo en «Detalle» sin cambiar el estado del archivo (por ejemplo, por qué no se subió)."""
+    try:
+        _pedir({'accion': 'nota', 'id': id_, 'detalle': str(detalle)[:200]}, intentos=2)
+    except Exception as e:
+        print(f'  nota sin anotar: {id_} ({type(e).__name__})', flush=True)
+
+
+def bajar_original(id_, rev, destino):
+    """Baja la versión escaneada guardada para siempre en el historial del archivo, de a pedazos."""
+    desde, total = 0, None
+    with open(destino, 'wb') as f:
+        while total is None or desde < total:
+            j = _pedir({'accion': 'original', 'id': id_, 'rev': rev, 'desde': desde, 'largo': TROZO})
+            datos = base64.b64decode(j.get('datos') or '')
+            if not datos:
+                break
+            f.write(datos)
+            desde += len(datos)
+            total = int(j.get('total') or desde)
+    with open(destino, 'rb') as f:
+        return f.read(5) == b'%PDF-' and os.path.getsize(destino) == total
+
+
+def _md5(ruta):
+    h = hashlib.md5()
+    with open(ruta, 'rb') as f:
+        for trozo in iter(lambda: f.read(1 << 20), b''):
+            h.update(trozo)
+    return h.hexdigest()
+
+
+def _poner(sesion, ruta):
+    """Sube el archivo entero a una sesión de subida de Drive (la abre el buzón). Devuelve el md5 que quedó."""
+    tam = os.path.getsize(ruta)
+    for k in range(3):
+        try:
+            with open(ruta, 'rb') as f:
+                r = requests.put(sesion, data=f, headers={'Content-Length': str(tam)}, timeout=900)
+            if r.status_code in (200, 201):
+                return r.json().get('md5Checksum', '')
+            print(f'  subida: HTTP {r.status_code} {r.text[:120]}', flush=True)
+            if r.status_code in (400, 401, 403, 404):
+                return ''
+        except requests.RequestException as e:
+            print(f'  subida: reintento ({type(e).__name__})', flush=True)
+        time.sleep(10 * (k + 1))
+    return ''
+
+
+def subir_escaneo(id_, ruta, **extra):
+    """Reemplaza el contenido del texto en el Drive del EDI y en el Drive público (el que lee la web), con el mismo
+    ID en los dos. Devuelve la respuesta del buzón (estado, mb, publicado)."""
+    md5, tam = _md5(ruta), os.path.getsize(ruta)
+    j = _pedir({'accion': 'sesion', 'id': id_, 'bytes': tam})
+    hecho_a = _poner(j['a'], ruta) == md5 if j.get('a') else False
+    hecho_b = _poner(j['b'], ruta) == md5 if j.get('b') else False
+    if not hecho_a or (j.get('b') and not hecho_b):
+        if tam > 24 << 20:
+            return {'ok': False, 'error': 'no se pudo subir (y es muy grande para mandarlo por el buzón)'}
+        with open(ruta, 'rb') as f:
+            b64 = base64.b64encode(f.read()).decode()
+        r = _pedir({'accion': 'reemplazar64', 'id': id_, 'pdf': b64, 'a': not hecho_a, 'b': bool(j.get('b')) and not hecho_b})
+        hecho_a = hecho_a or r.get('a', False)
+        hecho_b = hecho_b or r.get('b', False)
+    if not hecho_a:
+        return {'ok': False, 'error': 'no se pudo reemplazar en el Drive del EDI'}
+    return _pedir(dict(extra, accion='escaneado', id=id_, md5=md5, publicado=bool(hecho_b), gemelo=j.get('gemelo', '')))

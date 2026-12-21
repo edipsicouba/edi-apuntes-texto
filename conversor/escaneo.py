@@ -47,7 +47,26 @@ HILOS = max(1, (os.cpu_count() or 2))
 
 
 # ---------------------------------------------------------------- 1. cada hoja del PDF, tal como se ve
-def _cuartos(pg, xref):
+def _sello(pg, ims):
+    """La propaganda «Escaneado con CamScanner» que esa aplicación agrega al pie como una segunda imagen: apaisada,
+    chica, abajo y fuera de la foto. Devuelve (su xref, dónde está) o None. No es parte del texto."""
+    if len(ims) != 2:
+        return None
+    try:
+        lugar = {im[0]: pg.get_image_rects(im[0]) for im in ims}
+        for im, otra in (ims, ims[::-1]):
+            if len(lugar[im[0]]) != 1 or len(lugar[otra[0]]) != 1 or not 8.5 < im[2] / max(1, im[3]) < 10.5:
+                continue
+            r, foto = lugar[im[0]][0], lugar[otra[0]][0]
+            hoja_ = pg.rect.get_area()
+            if r.get_area() < .03 * hoja_ and foto.get_area() > .3 * hoja_ and (r & foto).get_area() < .3 * r.get_area():
+                return im[0], r
+    except Exception:
+        pass
+    return None
+
+
+def _cuartos(pg, xref, minimo=.5):
     """Cuántos cuartos de vuelta (como np.rot90) lleva la imagen guardada para quedar como se ve la página, y el
     tamaño real de la imagen en puntos. Sale de la matriz con que el PDF ubica la imagen y del giro de la página.
     None si está espejada, torcida de más o no cubre la hoja."""
@@ -62,7 +81,7 @@ def _cuartos(pg, xref):
     if abs(((tot - q * 90 + 180) % 360) - 180) > 8:                            # no es un cuarto de vuelta
         return None
     c = pg.cropbox
-    if (caja_ & c).get_area() < .5 * c.get_area():                            # una figura chica, no la hoja
+    if (caja_ & c).get_area() < minimo * c.get_area():                        # una figura chica, no la hoja
         return None
     return {0: 0, 1: 3, 2: 2, 3: 1}[q], (math.hypot(m.a, m.b), math.hypot(m.c, m.d)), caja_
 
@@ -112,10 +131,12 @@ def _decodificar(d, xref):
 MARCAS = ('fill-text', 'stroke-text', 'fill-path', 'stroke-path', 'fill-image', 'fill-imgmask', 'fill-shade')
 
 
-def _tapada(pg):
+def _tapada(pg, sello=None):
     """¿Se ve algo más que la imagen? Algo dibujado después, encima (un cuadro blanco que tapa, un subrayado, texto),
     o antes pero fuera de la imagen y que no sea blanco. Entonces la hoja no se muestra con la imagen sola."""
     log = pg.get_bboxlog()
+    if sello:
+        log = [x for x in log if not (x[0] == 'fill-image' and abs(pymupdf.Rect(x[1]) - sello[1]) < 3)]
     k = next((i for i, (t, _) in enumerate(log) if t in ('fill-image', 'fill-imgmask')), None)
     if k is None:
         return True
@@ -140,11 +161,14 @@ def hoja(d, i):
       'dibujada' la hoja dibujada de nuevo y comprimida (solo si trae una capa de OCR vieja y no es una sola imagen)."""
     pg = d[i]
     ims = pg.get_images(full=True)
+    sello = _sello(pg, ims)
+    if sello:
+        ims = [im for im in ims if im[0] != sello[0]]
     vis, inv = _letras(pg)
-    if len(ims) == 1 and not ims[0][1] and vis <= 40 and not _tapada(pg):
+    if len(ims) == 1 and not ims[0][1] and vis <= 40 and not _tapada(pg, sello):
         try:
             xref = ims[0][0]
-            q = _cuartos(pg, xref)
+            q = _cuartos(pg, xref, .3 if sello else .5)
             g = _decodificar(d, xref) if q else None
             if g is not None:
                 k, (ancho_pt, alto_pt), caja_ = q
@@ -543,11 +567,15 @@ def caja(g):
 
 def en_blanco(g):
     """True si la página no tiene contenido: ni un arranque de palabra (tres letras seguidas en un renglón) ni una
-    figura ni una letra grande. Las motas, las rayas del fotocopiado y las manchas sueltas no son contenido.
-    Ante la duda la página se conserva."""
+    figura ni una letra grande. Las motas, las rayas del fotocopiado, las manchas sueltas y el marco negro que queda
+    alrededor del libro no son contenido. Ante la duda la página se conserva."""
     t = (g < 128).astype(np.uint8)
     k, lab, st, _ = cv2.connectedComponentsWithStats(t, 8)
-    comp = st[1:]
+    H, W = t.shape
+    centro = lab[int(H * .06):int(H * .84), int(W * .15):int(W * .85)]
+    dentro = np.bincount(centro.ravel(), minlength=k) > .002 * centro.size
+    borde = (st[:, 0] <= 1) | (st[:, 1] <= 1) | (st[:, 0] + st[:, 2] >= W - 1) | (st[:, 1] + st[:, 3] >= H - 1)
+    comp = st[1:][(dentro | ~borde)[1:]]                                      # lo que toca el borde y no llega al centro
     if any(a >= 3000 and w >= 40 and h >= 40 for x, y, w, h, a in comp):
         return False                                                          # figura
     if any(h >= 45 and a >= 300 and a / (w * h) >= .25 and w >= 12 for x, y, w, h, a in comp):
@@ -869,7 +897,9 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
             if p.get('papel') and p['modo'] != 'dibujada':
                 pg.draw_rect(pg.rect, color=None, fill=p['papel'], width=0)
             if p['modo'] == 'directa':
-                _fiel(out, pg, out[p['hoja']].get_images(full=True)[0][0], p)
+                ims = out[p['hoja']].get_images(full=True)
+                sello = _sello(out[p['hoja']], ims)
+                _fiel(out, pg, next(im[0] for im in ims if not sello or im[0] != sello[0]), p)
             elif p['modo'] == 'forma':
                 _forma(out, pg, src, p, cache)
             else:

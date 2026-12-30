@@ -176,6 +176,15 @@ def _poner(sesion, ruta):
     return ''
 
 
+def reemplazar(id_, ruta):
+    """Cambia el contenido en los dos Drives, sin tocar las anotaciones de la planilla."""
+    md5 = _md5(ruta)
+    j = _pedir({'accion': 'sesion', 'id': id_, 'bytes': os.path.getsize(ruta)})
+    hecho_a = _poner(j['a'], ruta) == md5 if j.get('a') else False
+    hecho_b = _poner(j['b'], ruta) == md5 if j.get('b') else False
+    return {'ok': hecho_a or hecho_b, 'publicado': hecho_b}
+
+
 def subir_escaneo(id_, ruta, **extra):
     """Reemplaza el contenido del texto en el Drive del EDI y en el Drive público (el que lee la web), con el mismo
     ID en los dos. Devuelve la respuesta del buzón (estado, mb, publicado)."""

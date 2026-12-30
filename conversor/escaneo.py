@@ -155,6 +155,13 @@ def _tapada(pg, sello=None):
 
 
 def hoja(d, i):
+    """La hoja i (ver _hoja) y, si es una fotocopia en blanco y negro con trama, dónde está."""
+    h = _hoja(d, i)
+    h['trama'] = trama(h['img']) if h['bn'] and not h.get('oscura') else None
+    return h
+
+
+def _hoja(d, i):
     """La hoja i como imagen en grises a 300 ppp (0 = tinta), tal como se ve, y cómo se va a mostrar:
       'directa'  la imagen original de la hoja, sin recomprimir (y sin la capa de OCR vieja que tuviera);
       'forma'    la hoja original entera (varias imágenes, texto encima…), también sin recomprimir;
@@ -231,6 +238,44 @@ def hoja(d, i):
                 modo='dibujada' if inv > 40 else 'forma', pts=(pg.rect.width, pg.rect.height), ppp=round(ppp))
 
 
+def trama(g):
+    """En las fotocopias en blanco y negro, lo oscuro que rodea al libro (el vidrio sin tapar) queda como una trama de
+    puntitos al azar, pareja y pegada al borde de la hoja. Devuelve dos máscaras (la mancha, y la mancha con 6 mm más
+    alrededor) o None si no hay. Las fotos y los recuadros grises no cuentan: no llegan al borde o no son parejos.
+    Sirve para medir (lomo, giro, recorte, página en blanco); la imagen que se muestra no se toca."""
+    t = (g < 128).astype(np.uint8) * 255
+    tam = (max(1, t.shape[1] // 72), max(1, t.shape[0] // 72))                 # ventanas de 6 mm
+    achicar = lambda a: cv2.resize(a, tam, interpolation=cv2.INTER_AREA) / 255.0
+    cx, cy, d = achicar(cv2.absdiff(t[:, 1:], t[:, :-1])), achicar(cv2.absdiff(t[1:], t[:-1])), achicar(t)
+    segura = (np.minimum(cx, cy) > .18) & (d > .25) & (d < .7)
+    if segura.mean() < .06:
+        return None
+    vecina = segura | ((cx + cy > .2) & (d > .3))                              # donde la trama tiene rayas; el texto tiene menos tinta
+    n, lab, st, _ = cv2.connectedComponentsWithStats(vecina.astype(np.uint8), connectivity=8)
+    m = np.zeros(vecina.shape, np.uint8)
+    for i in range(1, n):
+        x, y, bw, bh, a = st[i]
+        zona = (lab == i) & segura
+        if zona.sum() < .06 * m.size or not (x == 0 or y == 0 or x + bw == tam[0] or y + bh == tam[1]):
+            continue
+        if np.median(np.abs(d[zona] - np.median(d[zona]))) <= .05:             # pareja: no es una foto
+            m[lab == i] = 1
+    m = cv2.morphologyEx(cv2.copyMakeBorder(m, 3, 3, 3, 3, cv2.BORDER_REPLICATE), cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))[3:-3, 3:-3]
+    m = np.ascontiguousarray(m)
+    if not m.any():
+        return None
+    grande = lambda a: cv2.resize(a, (t.shape[1], t.shape[0]), interpolation=cv2.INTER_NEAREST) > 0
+    return grande(m), grande(cv2.dilate(m, np.ones((3, 3), np.uint8)))
+
+
+def _sin(g, mascara):
+    if mascara is None:
+        return g
+    g = g.copy()
+    g[mascara] = 255
+    return g
+
+
 # ---------------------------------------------------------------- 2. al derecho (páginas escaneadas giradas)
 def _osd(g, dpi, tmp):
     f = os.path.join(tmp, f'osd_{os.getpid()}_{id(g)}_{dpi}.png')
@@ -277,7 +322,53 @@ def se_lee_mejor(g, rot, dpi, tmp):
     return b >= max(8, 1.5 * a)
 
 
+DE_COSTADO = .6                               # una página al derecho da 1,3 o más; un renglón de costado, 0,3 a 0,45
+
+
+def costado(g, dpi=DPI):
+    """Cuánto más marcados están los renglones a lo ancho que a lo alto (alternancia de tinta y blanco, por franjas para
+    que la inclinación no la borre). None si la página casi no tiene texto."""
+    e = 72 / dpi
+    p = cv2.resize(g, None, fx=e, fy=e, interpolation=cv2.INTER_AREA) if e < .99 else g
+    fondo = cv2.morphologyEx(p, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    tinta = (fondo.astype(np.int16) - p.astype(np.int16) > 40).astype(np.float32)
+    if tinta.mean() < .01:
+        return None
+
+    def alternancia(t):
+        v = []
+        for k in range(12):
+            f = t[:, k * t.shape[1] // 12:(k + 1) * t.shape[1] // 12]
+            if f.size and f.mean() >= .02:
+                q = f.mean(1)
+                v.append(float(np.abs(np.diff(np.convolve(q, np.ones(3) / 3, 'same'))).sum() / (q.sum() + 1e-6)))
+        return float(np.median(v)) if len(v) >= 3 else None
+    a, b = alternancia(tinta), alternancia(tinta.T)
+    return a / b if a is not None and b else None
+
+
+def para_que_lado(g, tmp):
+    """90 o 270: para dónde girar una hoja con los renglones de costado (al derecho se leen palabras; patas para arriba,
+    casi ninguna). 0 si no se puede saber."""
+    a, b = (palabras_reales(np.ascontiguousarray(np.rot90(g, CUARTOS[r])), DPI, tmp) for r in (90, 270))
+    if max(a, b) < 12 or max(a, b) < 2.5 * min(a, b):
+        return 0
+    return 90 if a > b else 270
+
+
 def orientacion_y_pista(g, tmp):
+    """Como _orientacion; si esa lectura duda y los renglones van de costado, decide leyendo la hoja para los dos lados."""
+    rot, pista, conf = _orientacion(g, tmp)
+    if not rot:
+        c = costado(g)
+        if c is not None and c < DE_COSTADO:
+            rot = para_que_lado(g, tmp)
+            if rot:
+                return rot, rot, max(conf, 4.0)
+    return rot, pista, conf
+
+
+def _orientacion(g, tmp):
     """(giro decidido, giro que sugiere la lectura a 150 ppp, su confianza). El giro decidido son los grados (sentido
     horario) que hay que girar la hoja para que el texto quede al derecho: 0, 90, 180 o 270. Solo se gira con mucha
     seguridad: dos lecturas de orientación (a 150 y a 300 ppp) tienen que coincidir y, si dice «al revés», además la
@@ -497,6 +588,10 @@ def _lomo_en(g, medio):
         x = _sombra(g, medio, .05, tramo, veces)
         if x is not None:
             return x
+    lados = [float(np.median(letras[int(n * z0):int(n * z1)])) for z0, z1 in ((.1, medio - .05), (medio + .05, .9))]
+    if min(lados) < .002 < max(lados):                                        # una de las dos páginas está vacía
+        x, pisa = _afinar(g, int(w * medio))
+        return x if pisa < 3 else None
     pisa, a = _letras_cerca(g, int(w * medio), .04)                           # 3) un blanco finito entre dos textos
     huecos = [t for t in huecos_de(pisa == 0) if t[1] - t[0] >= .001 * w and t[0] > 0 and t[1] < len(pisa)]
     if not huecos or pisa.mean() < 3:
@@ -549,6 +644,8 @@ def caja(g):
         if a < .0003 * W * H:
             continue                                                          # mota
         cx = x + bw / 2
+        if bh > .85 * H and bw < .2 * W and (cx < .3 * W or cx > .7 * W) and tinta[y:y + bh, x + 3:max(x + 4, x + bw - 3)].mean() > .7:
+            continue                                                          # banda negra de punta a punta
         if bh > .3 * H and bw < .06 * W and (cx < .18 * W or cx > .82 * W):
             nucleo = tinta[y + 3:y + bh - 3, x + 3:x + bw - 3]
             if nucleo.size and nucleo.shape[1] >= 3 and nucleo.mean() > .6:
@@ -614,12 +711,26 @@ def papel(pg, rot, xa, xb, ancho):
 
 
 # ---------------------------------------------------------------- 6. primera y segunda pasada: la geometría
-def _primera(g, tmp):
+def _medible(d, i, entera=False):
+    """La hoja sin la trama de los bordes, para buscar el lomo y la orientación (y la hoja entera, si tenía trama)."""
+    h = hoja(d, i)
+    g = _sin(h['img'], h['trama'][0]) if h['trama'] else h['img']
+    return (g, h['img'] if h['trama'] else None) if entera else g
+
+
+def _primera(vistas, tmp):
+    g, entera = vistas
     rot, pista, conf = orientacion_y_pista(g, tmp)
+    if not rot and entera is not None:                                        # quedó poco texto a la vista
+        rot, pista, conf = max((rot, pista, conf), orientacion_y_pista(entera, tmp), key=lambda r: (r[0] in (90, 270), r[2]))
+    dudosa = False                                                            # va de costado y no se sabe para qué lado
     if rot:
         g = np.rot90(g, CUARTOS[rot])
+    else:
+        c = costado(g)
+        dudosa = c < DE_COSTADO if c is not None else entera is not None
     x, dos = lomo(g)
-    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15, pista, conf, g.shape[1]
+    return rot, x, dos, g.shape[1] >= g.shape[0] * 1.15, pista, conf, g.shape[1], dudosa
 
 
 def _girar_recorte(d, q, visto):
@@ -646,7 +757,7 @@ def medir(origen, tmp, hilos=HILOS):
     with cf.ThreadPoolExecutor(hilos) as ex:
         vuelo = {}
         for i in range(n):
-            vuelo[ex.submit(_primera, hoja(d, i)['img'], tmp)] = i
+            vuelo[ex.submit(_primera, _medible(d, i, True), tmp)] = i
             if len(vuelo) >= hilos * 2:
                 hecho, _ = cf.wait(list(vuelo), return_when=cf.FIRST_COMPLETED)
                 for f in hecho:
@@ -659,10 +770,22 @@ def medir(origen, tmp, hilos=HILOS):
     if sum(1 for r in p1 if r[0] in (90, 270)) >= 2:
         for i, r in enumerate(p1):
             if r[0] == 0 and r[4] in (90, 270) and r[5] >= 1.0:
-                g = np.rot90(hoja(d, i)['img'], CUARTOS[r[4]])
+                g = np.rot90(_medible(d, i), CUARTOS[r[4]])
                 x, dos = lomo(g)
-                p1[i] = (r[4], x, dos, g.shape[1] >= g.shape[0] * 1.15, r[4], r[5], g.shape[1])
-    lomo_parejo(p1, lambda i: np.ascontiguousarray(np.rot90(hoja(d, i)['img'], CUARTOS[p1[i][0]])) if p1[i][0] else hoja(d, i)['img'])
+                p1[i] = (r[4], x, dos, g.shape[1] >= g.shape[0] * 1.15, r[4], r[5], g.shape[1], False)
+    # las que van de costado y tienen tan poco texto que no se puede leer para qué lado: como las demás de su forma, o
+    # como las de al lado hoja por medio (hay quien da vuelta el libro en cada hoja)
+    for i, r in enumerate(p1):
+        if r[0] == 0 and r[7]:
+            misma = lambda q: not q[7] and (q[3] != (q[0] in (90, 270))) == r[3]
+            todas = [q[0] for q in p1 if misma(q)]
+            cerca = [p1[j][0] for j in range(i - 8, i + 9, 2) if 0 <= j < n and j != i and misma(p1[j])]    # hoja por medio
+            lado = next((x for v in (todas, cerca) for x in (90, 270) if v.count(x) >= max(3, .8 * len(v))), 0)
+            if lado:
+                g = np.rot90(_medible(d, i), CUARTOS[lado])
+                x, dos = lomo(g)
+                p1[i] = (lado, x, dos, g.shape[1] >= g.shape[0] * 1.15, lado, r[5], g.shape[1], False)
+    lomo_parejo(p1, lambda i: np.ascontiguousarray(np.rot90(_medible(d, i), CUARTOS[p1[i][0]])) if p1[i][0] else _medible(d, i))
     apaisadas = sum(1 for r in p1 if r[3])
     con_lomo = sum(1 for r in p1 if r[1] is not None and r[2])                # lomo y texto de los dos lados
     dividir = con_lomo >= 1 and con_lomo >= .5 * apaisadas                    # un libro abierto, no unas diapositivas
@@ -673,6 +796,8 @@ def medir(origen, tmp, hilos=HILOS):
         h = hoja(d, i)
         g = h['img']
         visto = (g.shape[1], g.shape[0])
+        con_trama = [np.ascontiguousarray(np.rot90(m, CUARTOS[rot])) for m in h['trama']] if h['trama'] else None
+        inf['con_trama'] = inf.get('con_trama', 0) + (con_trama is not None)
         if rot:
             g = np.ascontiguousarray(np.rot90(g, CUARTOS[rot]))
             inf['giradas'] += 1
@@ -682,14 +807,20 @@ def medir(origen, tmp, hilos=HILOS):
         inf['dobles'] += len(cortes) == 2
         for xa, xb in cortes:
             num += 1                                                          # número de página antes de quitar blancas
-            p = np.ascontiguousarray(g[:, xa:xb])
+            p = limpia = vacia = np.ascontiguousarray(g[:, xa:xb])
+            if con_trama:
+                limpia, vacia = (_sin(p, m[:, xa:xb]) for m in con_trama)
             if h.get('oscura'):                                                # tapa: entera, sin enderezar
                 a, c = 0.0, (0, 0, p.shape[1], p.shape[0])
             else:
-                a = angulo(p)
-                p = girar(p, a, h['bn'])
-                c = caja(p)
-            if c is None or (not h.get('oscura') and en_blanco(p)):
+                a = angulo(limpia)
+                if con_trama:
+                    limpia, vacia = girar(limpia, a, h['bn']), girar(vacia, a, h['bn'])
+                    p = girar(p, a, h['bn'])
+                else:
+                    p = limpia = vacia = girar(p, a, h['bn'])
+                c = caja(limpia)
+            if c is None or (not h.get('oscura') and en_blanco(vacia)):
                 inf['en_blanco'].append(num)
                 continue
             if a:
@@ -706,9 +837,16 @@ def medir(origen, tmp, hilos=HILOS):
                 p[afuera] = _claro(fondo)
             rec = os.path.join(tmp, f'c{len(pags):05d}.png')
             cv2.imwrite(rec, p[c[1]:c[3], c[0]:c[2]])
+            leer = rec
+            if con_trama:                                                      # el buscador no lee la trama
+                leer = os.path.join(tmp, f'l{len(pags):05d}.png')
+                cv2.imwrite(leer, limpia[c[1]:c[3], c[0]:c[2]])
+            de_costado = costado(limpia[c[1]:c[3], c[0]:c[2]])
+            gira = para_que_lado(limpia[c[1]:c[3], c[0]:c[2]], tmp) if de_costado is not None and de_costado < DE_COSTADO else 0
+            inf['giradas_solas'] = inf.get('giradas_solas', 0) + (gira != 0)
             pags.append(dict(n=num, hoja=i, rot=rot, xa=xa, xb=xb, alto=g.shape[0], ang=a, caja=c, bn=h['bn'],
                              directa=dict(h['directa']) if h['directa'] else None, modo=h['modo'], visto=visto,
-                             pts=h.get('pts'), papel=fondo, rec=rec, ppp=h.get('ppp') or 0))
+                             pts=h.get('pts'), papel=fondo, rec=rec, leer=leer, ppp=h.get('ppp') or 0, gira=gira))
             inf['dibujadas'] += h['modo'] == 'dibujada'
             inf['formas'] = inf.get('formas', 0) + (h['modo'] == 'forma')
     d.close()
@@ -895,6 +1033,18 @@ def _dibujada(src, p, base, calidad):
     return img2pdf.convert(img, layout_fun=img2pdf.get_layout_fun(tam))
 
 
+def _pagina(p, recorte):
+    """La página nueva como imagen a 300 ppp: el recorte en su lugar, sobre el color del papel."""
+    rec = cv2.imread(recorte, cv2.IMREAD_GRAYSCALE)
+    if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
+        rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA if p['f'] < 1 else cv2.INTER_CUBIC)
+        if p['bn']:
+            rec = np.where(rec < 128, 0, 255).astype(np.uint8)
+    im = np.full((p['H'], p['W']), _claro(p['papel']) if p.get('papel') else 255, np.uint8)
+    im[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
+    return im
+
+
 def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=HILOS, calidad=70):
     src = pymupdf.open(origen)
     out = pymupdf.open()
@@ -905,16 +1055,10 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
     minis, capas, cache = [], [], {}
     with cf.ThreadPoolExecutor(hilos) as ex:
         for k, p in enumerate(pags):
-            rec = cv2.imread(p['rec'], cv2.IMREAD_GRAYSCALE)
-            if (rec.shape[1], rec.shape[0]) != (p['w'], p['h']):
-                rec = cv2.resize(rec, (p['w'], p['h']), interpolation=cv2.INTER_AREA if p['f'] < 1 else cv2.INTER_CUBIC)
-                if p['bn']:
-                    rec = np.where(rec < 128, 0, 255).astype(np.uint8)
-            claro = _claro(p['papel']) if p.get('papel') else 255
-            im = np.full((p['H'], p['W']), claro, np.uint8)
-            im[p['dy']:p['dy'] + p['h'], p['dx']:p['dx'] + p['w']] = rec
+            im = _pagina(p, p['rec'])
             base = os.path.join(tmp, f'p{k:05d}')
-            cv2.imwrite(base + '.png', im)
+            para_leer = im if p['leer'] == p['rec'] else _pagina(p, p['leer'])
+            cv2.imwrite(base + '.png', np.rot90(para_leer, CUARTOS[p['gira']]) if p.get('gira') else para_leer)
             capas.append(ex.submit(_capa, base + '.png', base, idioma) if idioma else None)
             minis.append(cv2.resize(im, (max(1, p['W'] // 8), max(1, p['H'] // 8)), interpolation=cv2.INTER_AREA))
             pg = out.new_page(width=p['W'] * 72 / DPI, height=p['H'] * 72 / DPI)
@@ -935,10 +1079,12 @@ def armar(origen, pags, destino, tmp, idioma='spa', titulo='', autor='', hilos=H
             if t is not None:
                 capa = pymupdf.open(t.result())
                 palabras.append(len(capa[0].get_text('words')))
-                pg.show_pdf_page(pg.rect, capa, 0, overlay=True)
+                pg.show_pdf_page(pg.rect, capa, 0, overlay=True, rotate=pags[k].get('gira', 0))
             else:
                 palabras.append(0)
             pg.insert_text((MARGEN * 72 / DPI, 52 * 72 / DPI), MARCA, fontsize=7, fontname='helv', color=NARANJA)
+            if pags[k].get('gira'):
+                pg.set_rotation(pags[k]['gira'])
     if n0:
         out.delete_pages(0, n0 - 1)
     out.set_metadata({'title': titulo, 'author': autor, 'creator': 'EDI Psicología UBA - Apuntes digitales',
@@ -977,7 +1123,10 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
     peor, giradas, vistas = (1.0, 0), [], 0
     for k, m in enumerate(minis):
         z = DPI / 8 / 72
+        giro = d[k].rotation
+        d[k].set_rotation(0)
         pix = d[k].get_pixmap(matrix=pymupdf.Matrix(z, z), colorspace=pymupdf.csGRAY)
+        d[k].set_rotation(giro)
         v = cv2.resize(np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w), (m.shape[1], m.shape[0]), interpolation=cv2.INTER_AREA)
         a, b = 255.0 - cv2.GaussianBlur(m, (5, 5), 0), 255.0 - cv2.GaussianBlur(v, (5, 5), 0)
         (dx, dy), _ = cv2.phaseCorrelate(a.astype(np.float32), b.astype(np.float32))
@@ -1010,6 +1159,32 @@ def comprobar(destino, minis, tmp, muestra_osd=8):
             giradas.append(k + 1)
     d.close()
     return peor, giradas
+
+
+def girar_sueltas(destino, giradas, tmp):
+    """La comprobación encontró páginas giradas (una tapa o una lámina que en la hoja entera no se podía leer): se ponen
+    al derecho con el giro de página. Se miran esas, las demás que parecen de costado y, si alguna está al revés, todas."""
+    d = pymupdf.open(destino)
+
+    def vista(k, dpi):
+        pix = d[k].get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+        return np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+    giros = {k - 1: orientacion(vista(k - 1, DPI), tmp) for k in giradas}
+    for k in range(len(d)):
+        if k not in giros and (180 in giros.values() or (costado(vista(k, 72), 72) or 9) < 1.1):
+            giros[k] = orientacion(vista(k, DPI), tmp)
+    n = 0
+    for k, r in giros.items():
+        if r:
+            d[k].set_rotation((d[k].rotation + r) % 360)
+            n += 1
+    if n:
+        d.save(destino + '.g', garbage=1, deflate=True)
+        d.close()
+        os.replace(destino + '.g', destino)
+    else:
+        d.close()
+    return n
 
 
 def _sin_anotaciones(origen, tmp):
@@ -1048,6 +1223,9 @@ def mejorar(origen, destino, idioma='spa', titulo='', autor='', hilos=HILOS):
             palabras, minis = armar(fuente, pags, destino, tmp, idioma, titulo, autor, hilos, calidad=50)
             despues = os.path.getsize(destino)
         peor, giradas = comprobar(destino, minis, tmp)
+        if giradas:
+            inf['giradas_solas'] = inf.get('giradas_solas', 0) + girar_sueltas(destino, giradas, tmp)
+            peor, giradas = comprobar(destino, minis, tmp)
     problema = ''
     if peor[0] < UMBRAL_PARECIDO:
         problema = f'la página {peor[1]} no salió como debía (parecido {peor[0]})'
@@ -1080,6 +1258,8 @@ def resumen(inf):
         partes.append(f"{inf['dibujadas']} redibujadas")
     if inf.get('acostadas'):
         partes.append(f"{inf['acostadas']} apaisadas")
+    if inf.get('giradas_solas'):
+        partes.append(f"{inf['giradas_solas']} páginas sueltas puestas al derecho")
     return 'escaneo mejorado: ' + ', '.join(partes)
 
 

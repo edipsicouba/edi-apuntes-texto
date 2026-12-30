@@ -1,4 +1,5 @@
-"""Revisa, en un escaneo mejorado ya publicado, cómo quedaron cortadas las hojas dobles. No cambia nada.
+"""Revisa, en un escaneo mejorado ya publicado, cómo quedaron las páginas: el corte de las hojas dobles, páginas de
+costado, letra chica y manchas de puntitos. No cambia nada.
 
 La página publicada muestra media hoja, pero adentro del PDF está la imagen de la hoja entera: de ahí se saca por dónde
 se cortó. Avisa si el corte parte renglones lejos del lomo o si una hoja con dos páginas quedó sin separar. Son avisos para volver a pasar el programa por ese texto, no una prueba de que esté mal."""
@@ -14,6 +15,21 @@ from . import escaneo
 _N = rb'(-?[\d.]+)'
 _MARCO = re.compile(_N + rb' ' + _N + rb' m\s+' + _N + rb' ' + _N + rb' l\s+' + _N + rb' ' + _N + rb' l\s+' + _N + rb' ' + _N +
                     rb' l\s+h\s+W\s+n', re.S)
+
+
+def _como_se_armo(d):
+    """Las láminas de costado se publican con un giro de página: para medir, la página tal como se armó."""
+    giros = [pg.rotation for pg in d]
+    for pg in d:
+        if pg.rotation:
+            pg.set_rotation(0)
+    return giros
+
+
+def _como_estaba(d, giros):
+    for pg, r in zip(d, giros):
+        if r:
+            pg.set_rotation(r)
 
 
 def _parte(pg):
@@ -82,6 +98,14 @@ def _renglones_partidos(g, x):
 
 def revisar(d):
     """Lista de (páginas, aviso) con las hojas que habría que volver a cortar."""
+    giros = _como_se_armo(d)
+    try:
+        return _revisar(d)
+    finally:
+        _como_estaba(d, giros)
+
+
+def _revisar(d):
     hojas = {}                                                                # imagen → [(página, desde, hasta)]
     for i, pg in enumerate(d):
         p = _parte(pg)
@@ -94,6 +118,11 @@ def revisar(d):
         g = _imagen(d, *c)
         if g.shape[1] < g.shape[0] * 1.15:
             continue
+        if ((g < 40) | (g > 215)).mean() > .97:                               # fotocopia en blanco y negro: sin la trama
+            f = 3508 / g.shape[1]
+            m = escaneo.trama(g if f < 1.05 else cv2.resize(g, None, fx=f, fy=f, interpolation=cv2.INTER_NEAREST))
+            if m:
+                g = escaneo._sin(g, cv2.resize(m[1].astype(np.uint8), (g.shape[1], g.shape[0]), interpolation=cv2.INTER_NEAREST) > 0)
         if len(partes) == 1 and partes[0][2] - partes[0][1] > .9:             # la hoja entera, sin separar
             enteras.append((pags, _lomo(g)))
             continue
@@ -123,11 +152,49 @@ def ancho_util(d):
     """Qué parte del ancho de la hoja ocupa el contenido en la página típica (en el celular, la hoja llena la pantalla:
     si el contenido ocupa la mitad, la letra se ve a la mitad). None si no se puede saber."""
     v = []
+    giros = _como_se_armo(d)
     for pg in d:
         m = _CAJA.search(pg.read_contents())
         if m:
             v.append(float(m.group(3)) / pg.rect.width)
+    _como_estaba(d, giros)
     return float(np.median(v)) if len(v) >= .5 * len(d) and v else None
+
+
+def _vista(pg, dpi):
+    pix = pg.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+    return np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+
+
+def de_costado(d):
+    """Páginas con los renglones de costado."""
+    malas = []
+    for i, pg in enumerate(d):
+        c = escaneo.costado(_vista(pg, 72), 72)
+        if c is not None and c < escaneo.DE_COSTADO:
+            malas.append(i + 1)
+    return malas
+
+
+def con_trama(d):
+    """Páginas donde se ve una mancha grande de puntitos (lo oscuro alrededor del libro, en las fotocopias)."""
+    malas = []
+    giros = _como_se_armo(d)
+    for i, pg in enumerate(d):
+        m = _CAJA.search(pg.read_contents())
+        gris = _vista(pg, 24)                                                 # a esta escala la mancha es un gris parejo
+        gris = ((gris > 70) & (gris < 190)).astype(np.uint8)
+        if not m or cv2.erode(gris, np.ones((7, 7), np.uint8)).mean() < .03:  # casi ninguna página sigue de acá
+            continue
+        x, y, w, h = (float(t) for t in m.groups())
+        alto = pg.rect.height
+        pix = pg.get_pixmap(dpi=escaneo.DPI, colorspace=pymupdf.csGRAY, clip=pymupdf.Rect(x, alto - y - h, x + w, alto - y))
+        g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+        t = escaneo.trama(np.where(g < 128, 0, 255).astype(np.uint8))
+        if t and t[0].mean() > .08:
+            malas.append(i + 1)
+    _como_estaba(d, giros)
+    return malas
 
 
 def resumen(malos):

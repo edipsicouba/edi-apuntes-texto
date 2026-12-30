@@ -139,6 +139,9 @@ def revisar(item, tmp):
                     u = cortes.ancho_util(d)
                     if u and u < .68:
                         avisos.append(f'letra chica: el texto ocupa el {u * 100:.0f} % del ancho de la hoja')
+                    for malas, que in ((cortes.de_costado(d), 'de costado'), (cortes.con_trama(d), 'con mancha de puntitos')):
+                        if malas:
+                            avisos.append(f'{que}: {len(malas)} págs. ({", ".join(map(str, malas[:14]))}{"…" if len(malas) > 14 else ""})')
                 except Exception as e:
                     print(f'  {item["id"]}: sin revisar los cortes ({type(e).__name__}: {e})', flush=True)
             if motivos:
@@ -164,7 +167,7 @@ def _leer(d, n, item, fila, motivos, avisos, tmp, ruta):
             if letras[i] < 200:                                     # poca letra: la orientación no es confiable
                 continue
             try:
-                if escaneo.orientacion(_gris(d[i], 150), tmp) not in (0, None):
+                if escaneo.orientacion(_gris(d[i], escaneo.DPI), tmp) not in (0, None):
                     giradas += 1
             except Exception:
                 pass

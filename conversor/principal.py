@@ -20,6 +20,9 @@ CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano), o T
 MODO «control» (21/12/2026): no cambia ningún archivo. Baja cada texto visible de esas cátedras del Drive público y
 anota en la pestaña «Control de textos» si abre, si está publicado, si se lee, si está completo y si es lo que dice
 el título (control.py). Los que quedan «Para revisar» llevan una hoja de contacto.
+
+MODO «limpiar» (30/12/2026): a los textos convertidos les saca el párrafo gris del principio (limpiar.py) y los pone
+en los dos Drives con el mismo ID. No cambia el estado ni la versión escaneada guardada.
 """
 import concurrent.futures as cf
 import hashlib
@@ -30,7 +33,7 @@ import tempfile
 import time
 import traceback
 
-from . import buzon, clasificar, control, escaneo, semaforo, texto
+from . import buzon, clasificar, control, escaneo, limpiar, semaforo, texto
 
 # Textos que no están en castellano: ID del PDF del EDI → idioma de tesseract (por ahora, Francés de PS-839).
 try:
@@ -222,6 +225,23 @@ def escanear(item):
         return id_, 'Mejorado' if j.get('publicado') else 'MejoradoSinPublicar', time.time() - t0
 
 
+def limpiar_uno(item):
+    """Saca el aviso del principio. Si no está o algo no da, el archivo queda como estaba."""
+    id_ = item['id']
+    t0 = time.time()
+    with tempfile.TemporaryDirectory() as tmp:
+        ahora, nuevo = os.path.join(tmp, 'ahora.pdf'), os.path.join(tmp, 'nuevo.pdf')
+        if not buzon.bajar(id_, ahora):
+            return id_, 'SinBajar', 0
+        r = limpiar.quitar(ahora, nuevo)
+        if r != 'listo':
+            if r != 'sin aviso':
+                print(f'  {id_}: {r}', flush=True)
+            return id_, 'SinAviso' if r == 'sin aviso' else 'Revisar', time.time() - t0
+        j = buzon.reemplazar(id_, nuevo)
+        return id_, ('Limpio' if j['publicado'] else 'LimpioSinPublicar') if j['ok'] else 'SinSubir', time.time() - t0
+
+
 def revisar(item):
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -268,6 +288,14 @@ def seguro(item):
             traceback.print_exc()
             buzon.nota(item['id'], f'programa 3: falló ({type(e).__name__}: {str(e)[:120]}); queda como estaba')
             return item['id'], 'Falló', 0
+    if MODO == 'limpiar':
+        try:
+            return limpiar_uno(item)
+        except SystemExit:
+            raise
+        except Exception as e:
+            traceback.print_exc()
+            return item['id'], 'Falló', 0
     try:
         return rehacer(item) if MODO == 'rehacer' else uno(item)
     except SystemExit:
@@ -283,12 +311,14 @@ def seguro(item):
 
 def main():
     limite = time.time() + MINUTOS * 60
-    if MODO in ('escaneo', 'control') and not CLAVES:
+    if MODO in ('escaneo', 'control', 'limpiar') and not CLAVES:
         print(f'Modo {MODO}: falta elegir las cátedras (claves), por ejemplo PS-798,PS-719, o TODAS.', flush=True)
         return
     if MODO == 'control':
         return controlar(limite)
-    lista = buzon.pendientes(MODO, CLAVES) if MODO == 'escaneo' else buzon.pendientes(MODO)
+    lista = buzon.pendientes('escaneo', CLAVES) if MODO in ('escaneo', 'limpiar') else buzon.pendientes(MODO)
+    if MODO == 'limpiar':
+        lista = [x for x in lista if x.get('estado') == 'Convertido']
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido
     if LIMITE:

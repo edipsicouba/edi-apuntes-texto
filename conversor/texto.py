@@ -399,8 +399,6 @@ def convertir(origen, destino_docx, titulo, paginas=None, idioma='spa'):
     enc = sec.header.paragraphs[0]; enc.text = 'Apuntes digitales · EDI Psicología UBA'
     enc.runs[0].font.size = Pt(8); enc.runs[0].font.color.rgb = RGBColor(0xFF, 0x66, 0x00)
     t = doc.add_paragraph(); r = t.add_run(limpio(titulo)); r.bold = True; r.font.size = Pt(16)
-    av = doc.add_paragraph(); r = av.add_run('Versión en texto hecha a partir del escaneo. Los números entre corchetes indican dónde empieza cada página del original, para citar. Puede haber errores de reconocimiento: ante una duda, mirá el escaneo original.')
-    r.italic = True; r.font.size = Pt(9); r.font.color.rgb = RGBColor(0x66, 0x66, 0x66)
     ultimo = None; notas = []
     def marca(p, n):
         r = p.add_run(f' [{n}] ' if n is not None else ' [·] '); r.font.size = Pt(8); r.font.color.rgb = RGBColor(0x6A, 0x32, 0xC9)

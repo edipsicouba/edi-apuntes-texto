@@ -17,6 +17,8 @@ MODO «escaneo» (programa 3, desde el 21/12/2026): en vez de volver a tipear el
 convertido— y lo pone en el Drive del EDI y en el Drive público (el que lee la web), con el mismo ID en los dos.
 CLAVES: cátedras separadas por coma (por ejemplo, las del Curso de Verano), o TODAS; hace falta en modo escaneo.
 
+Desde el 30/12/2026 es lo que corre todas las mañanas con lo nuevo (SOLO_NUEVOS): ya no se vuelve a tipear nada.
+
 MODO «control» (21/12/2026): no cambia ningún archivo. Baja cada texto visible de esas cátedras del Drive público y
 anota en la pestaña «Control de textos» si abre, si está publicado, si se lee, si está completo y si es lo que dice
 el título (control.py). Los que quedan «Para revisar» llevan una hoja de contacto.
@@ -52,6 +54,7 @@ LIMITE = int(os.environ.get('LIMITE', '0') or 0)           # pruebas: como mucho
 MODO = os.environ.get('MODO', 'normal') or 'normal'
 PROGRAMA = 2                                              # versión del programa (orden de columnas, láminas, semáforo)
 CLAVES = [c.strip().upper() for c in os.environ.get('CLAVES', '').replace(';', ',').split(',') if c.strip()]
+SOLO_NUEVOS = os.environ.get('SOLO_NUEVOS', '') == '1'
 HILOS_ESCANEO = int(os.environ.get('HILOS_ESCANEO', '2'))
 MAX_MB_ESCANEO = float(os.environ.get('MAX_MB_ESCANEO', '400'))
 
@@ -319,6 +322,10 @@ def main():
     lista = buzon.pendientes('escaneo', CLAVES) if MODO in ('escaneo', 'limpiar') else buzon.pendientes(MODO)
     if MODO == 'limpiar':
         lista = [x for x in lista if x.get('estado') == 'Convertido']
+    if MODO == 'escaneo':                                     # los libros enormes ya se ven como el escaneo original: no se tocan
+        lista = [x for x in lista if x.get('estado') != 'Grande']
+        if SOLO_NUEVOS:                                       # tarea de cada mañana: lo que se sumó y todavía nadie revisó
+            lista = [x for x in lista if (x.get('estado') or '') in ('', 'Restaurado')]
     mia = [x for x in lista if int(hashlib.md5(x['id'].encode()).hexdigest(), 16) % PARTES == PARTE]
     mia.sort(key=lambda x: x.get('mb') or 0)                  # primero los livianos: avanza más rápido
     if LIMITE:

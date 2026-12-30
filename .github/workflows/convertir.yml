@@ -13,9 +13,9 @@ on:
         description: 'Prueba: como mucho esta cantidad de archivos por máquina (0 = todos)'
         default: '0'
       modo:
-        description: 'normal = pendientes; rehacer = volver a convertir con el programa corregido; escaneo = escaneo mejorado (programa 3); control = revisar los textos publicados (no cambia nada)'
+        description: 'normal = pendientes; rehacer = volver a convertir con el programa corregido; escaneo = escaneo mejorado (programa 3); control = revisar los textos publicados (no cambia nada); limpiar = sacar el aviso del principio'
         type: choice
-        options: [normal, rehacer, escaneo, control]
+        options: [normal, rehacer, escaneo, control, limpiar]
         default: normal
       claves:
         description: 'Para escaneo y control: cátedras separadas por coma (por ejemplo PS-798,PS-719), o TODAS'

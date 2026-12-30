@@ -55,8 +55,9 @@ jobs:
           PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && '20' || '4' }}
           MINUTOS: '290'
           LIMITE: ${{ inputs.limite || '0' }}
-          MODO: ${{ inputs.modo || 'normal' }}
-          CLAVES: ${{ inputs.claves || '' }}
+          MODO: ${{ inputs.modo || 'escaneo' }}
+          CLAVES: ${{ inputs.claves || (github.event_name == 'schedule' && 'TODAS') || '' }}
+          SOLO_NUEVOS: ${{ github.event_name == 'schedule' && '1' || '' }}
           HILOS_ESCANEO: '2'
           OMP_THREAD_LIMIT: '1'
         run: python -m conversor.principal

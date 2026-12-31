@@ -588,6 +588,9 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             for c in cel:
                 u, v = (nucleo(' '.join(w[4] for w in c['v'].get(k, ()))).lower() for k in (red, otro))
                 V.distintas += u != v
+        difieren = []
+        if red is not None and red in vieron and otro in vieron:
+            difieren = [nucleo(' '.join(w[4] for w in c['v'].get(red, ()))).lower() != nucleo(' '.join(w[4] for w in c['v'].get(otro, ()))).lower() for c in cel]
         sal, lug, ds, ant, empieza = [], [], 0, '', fin
         for i, cs in enumerate(prob):
             sig = rap[i + 1][0] if i + 1 < len(rap) and rap[i + 1] else ''
@@ -597,7 +600,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             t, d = V.elegir([(_cero(t, ant, empieza), c, p) for t, c, p in cs], ant, sig, empieza, corte if i == 0 else None, sigue)
             if t:
                 sal.append(t)
-                lug.append((cel[i]['x0'], cel[i]['x1'], t))
+                lug.append((cel[i]['x0'], cel[i]['x1'], t, bool(d or difieren and difieren[i])))
                 q = nucleo(t).lower().split()
                 ant = q[-1] if q and not re.search(r'[.,;:!?)»”"]$', t) else ''
                 empieza = bool(re.search(r'[.:!?…"“«”»(\-–—]$', t)) or not q
@@ -741,6 +744,8 @@ class Lexico:
             for a, b in CONF:
                 i = x.find(a)
                 while i >= 0:
+                    if a in 'aoes' and b in 'aoes' and i >= len(x) - 2:   # «eugenésica» y «eugenésico»: otra forma, no un error
+                        break
                     y = self.esq.get((x[:i] + b + x[i + len(a):]).translate(ACENTOS))
                     if y and self.z[y] >= (2.6 if len(x) >= 7 else 3.0) and self.z[y] > bz and len(y) >= 4:
                         best, bz = y, self.z[y]
@@ -792,11 +797,14 @@ def tramos(rs):
     for r in rs:
         al = max(1, r['y1'] - r['y0'])
         act = None
-        for x0, x1, t in r['l']:
+        for x0, x1, t, *k in r['l']:
             if act and x0 - act['x1'] < 1.5 * al:
                 act['t'] += ' ' + t
                 act['x1'] = max(act['x1'], x1)
+                act['l'].append((x0, x1, t, *k))
             else:
-                act = dict(t=t, x0=x0, y0=r['y0'], x1=x1, y1=r['y1'], c=r['c'], n=False)
+                act = dict(t=t, x0=x0, y0=r['y0'], x1=x1, y1=r['y1'], c=r['c'], n=False, l=[(x0, x1, t, *k)])
+                if r.get('tam'):
+                    act['tam'] = r['tam']
                 out.append(act)
     return out

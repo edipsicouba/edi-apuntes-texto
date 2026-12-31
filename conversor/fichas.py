@@ -69,7 +69,7 @@ def pagina(p, como):
     if como == 'd' and not p.rotation:                           # digital: los renglones salen del PDF
         rs = [r for b in base_md.bloques(p, False) for r in b]
         if sum(len(r['t']) for r in rs) > 60:
-            return _gris(p, dpi), [[r['x0'] / an, r['y0'] / al, r['x1'] / an, r['y1'] / al, notas.visible(r['t'])] for r in rs]
+            return _gris(p, dpi), [[r['x0'] / an, r['y0'] / al, r['x1'] / an, r['y1'] / al, r['t']] for r in rs]
     g, P = _gris(p, dpi), base_md.palabras()
     mejor = None
     for giro in (0, 1, 3, 2):
@@ -87,7 +87,7 @@ def pagina(p, como):
             break
     _, h, rs = mejor
     H, W = h.shape[0] / dpi * 72, h.shape[1] / dpi * 72
-    return h, [[r['x0'] / W, r['y0'] / H, r['x1'] / W, r['y1'] / H, notas.visible(' '.join(x[2] for x in r['l']))] for r in rs]
+    return h, [[r['x0'] / W, r['y0'] / H, r['x1'] / W, r['y1'] / H, ' '.join(x[2] for x in r['l'])] for r in rs]
 
 
 def _limpia(g):
@@ -97,6 +97,50 @@ def _limpia(g):
     m = cv2.resize(cv2.medianBlur(m, 15), (g.shape[1], g.shape[0])).astype(np.float32)
     r = np.clip(g.astype(np.float32) / np.maximum(m, 60) * 255, 0, 255)
     return np.clip((r - 60) * 255 / 165, 0, 255).astype(np.uint8)
+
+
+def _webp(g):
+    """La hoja limpia, a un ancho cómodo para el celular: (archivo, ancho, alto)."""
+    import cv2
+    ancho = min(g.shape[1], int(ANCHO * (1.55 if g.shape[1] > 1.15 * g.shape[0] else 1)))   # dos hojas de un libro abiertas: más ancha
+    im = cv2.resize(_limpia(g), (ancho, max(8, round(g.shape[0] * ancho / g.shape[1]))), interpolation=cv2.INTER_AREA)
+    f = io.BytesIO()                                             # cuatro grises sin pérdida: la letra queda nítida y pesa la mitad
+    Image.fromarray((np.round(im / 85) * 85).astype(np.uint8)).save(f, 'WEBP', lossless=True, quality=80, method=5)
+    return f.getvalue(), im.shape[1], im.shape[0]
+
+
+def _partes(rs):
+    e = lambda v: max(0, min(10000, round(v * 10000)))
+    return [[e(a), e(b), e(c), e(d), notas.visible(t)] for a, b, c, d, t in rs]
+
+
+def de_texto(pdf, pags, crudas, datos, id_):
+    """La ficha de un texto recién leído: su página más difícil (donde los programas dudaron más), en imagen, y sus renglones
+    como quedaron. Sirve para que una persona apruebe o rechace la lectura."""
+    t, w = datos['tipos'], datos['w']
+    d = pymupdf.open(pdf)
+    if d.needs_pass:
+        d.authenticate('')
+    m = max(w)
+    piso = min(130, .6 * m)
+    cand = [k for k in range(len(t)) if t[k] in 'cd' and w[k] >= piso and (t[k] == 'c' or not d[k].rotation) and crudas[k]]
+    if not cand:
+        d.close()
+        return None
+    def riesgo(k):
+        q = pags[k]
+        return 4 * (q.get('dud', 0) + .045 * q.get('dis', 0)) + sum(min(v, 2) for v in datos['r'].get(k, {}).values()) + 2 * datos['s'][k]
+    n = max(cand, key=lambda k: (riesgo(k), -abs(k - len(t) / 2)))
+    p = d[n]
+    dpi = int(min(300, (45e6 / (p.rect.width * p.rect.height)) ** .5 * 72))
+    g = _gris(p, dpi)
+    giro = pags[n].get('giro') or 0
+    if giro:
+        g = np.rot90(g, giro).copy()
+    W, H, tot = g.shape[1] / dpi * 72, g.shape[0] / dpi * 72, len(d)
+    d.close()
+    b, an, al = _webp(g)
+    return b, dict(id=id_, pag=n, de=tot, w=an, h=al, r=_partes([(x0 / W, y0 / H, x1 / W, y1 / H, s) for x0, y0, x1, y1, s in crudas[n]]))
 
 
 def ficha(item, tmp):
@@ -110,15 +154,10 @@ def ficha(item, tmp):
         d.authenticate('')
     n = min(n, len(d) - 1)
     g, rs = pagina(d[n], como)
-    paso, tot = d[n].rect.width / max(1, d[n].rect.height), len(d)
+    tot = len(d)
     d.close()
-    ancho = min(g.shape[1], int(ANCHO * (1.55 if g.shape[1] > 1.15 * g.shape[0] else 1)))   # dos hojas de un libro abiertas: más ancha
-    im = cv2.resize(_limpia(g), (ancho, max(8, round(g.shape[0] * ancho / g.shape[1]))), interpolation=cv2.INTER_AREA)
-    f = io.BytesIO()                                             # cuatro grises sin pérdida: la letra queda nítida y pesa la mitad
-    Image.fromarray((np.round(im / 85) * 85).astype(np.uint8)).save(f, 'WEBP', lossless=True, quality=80, method=5)
-    b = f.getvalue()
-    e = lambda v: max(0, min(10000, round(v * 10000)))
-    return b, dict(id=item['id'], pag=n, de=tot, w=im.shape[1], h=im.shape[0], r=[[e(a), e(b_), e(c), e(d_), t] for a, b_, c, d_, t in rs])
+    b, an, al = _webp(g)
+    return b, dict(id=item['id'], pag=n, de=tot, w=an, h=al, r=_partes(rs))
 
 
 def uno(item):
@@ -131,25 +170,38 @@ def uno(item):
             return item['id'], None, None, f'falla: {type(e).__name__}: {str(e)[:80]}', time.time() - t0
 
 
-def tanda(lista, parte, limite, trabajos, ejecutor):
-    import concurrent.futures as cf
-    cuenta, n, juntas, bytes_ = collections.Counter(), 0, [], 0
+class Paquete:
+    """Fichas que van juntas en un .zip a la carpeta privada."""
 
-    def cerrar():
-        nonlocal n, juntas, bytes_
-        if not juntas:
+    def __init__(self, nombre, parte):
+        self.nombre, self.parte, self.n = nombre, parte, 0
+        self.juntas, self.bytes = [], 0
+
+    def sumar(self, id_, b, j):
+        self.juntas.append((id_, b, j))
+        self.bytes += len(b) + len(json.dumps(j)) // 2
+        if self.bytes > PAQUETE_MB << 20:
+            self.cerrar()
+
+    def cerrar(self):
+        if not self.juntas:
             return
-        n += 1
-        nombre = f'{os.environ.get("TANDA") or "fichas"}-{parte:02d}-{n:02d}.zip'
+        self.n += 1
+        nombre = f'{self.nombre}-{self.parte:02d}-{self.n:02d}.zip'
         with tempfile.TemporaryDirectory() as tmp:
             z = os.path.join(tmp, nombre)
             with zipfile.ZipFile(z, 'w', zipfile.ZIP_STORED) as f:
-                for id_, b, j in juntas:
+                for id_, b, j in self.juntas:
                     f.writestr(id_ + '.webp', b)
-                f.writestr('fichas.json', json.dumps([j for _, _, j in juntas], ensure_ascii=False, separators=(',', ':')), zipfile.ZIP_DEFLATED)
+                f.writestr('fichas.json', json.dumps([j for _, _, j in self.juntas], ensure_ascii=False, separators=(',', ':')), zipfile.ZIP_DEFLATED)
             buzon.subir_base(nombre, z, 'application/zip')
-        print(f'Paquete {nombre}: {len(juntas)} fichas, {bytes_ >> 10} KB', flush=True)
-        juntas, bytes_ = [], 0
+        print(f'Paquete {nombre}: {len(self.juntas)} fichas, {self.bytes >> 10} KB', flush=True)
+        self.juntas, self.bytes = [], 0
+
+
+def tanda(lista, parte, limite, trabajos, ejecutor):
+    import concurrent.futures as cf
+    cuenta, paq = collections.Counter(), Paquete(os.environ.get('TANDA') or 'fichas', parte)
     with ejecutor(max_workers=trabajos) as ex:
         it, env = iter(lista), {}
 
@@ -171,12 +223,9 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
                 if est != 'ok':
                     print(f'{est} {id_}', flush=True)
                 if b:
-                    juntas.append((id_, b, j))
-                    bytes_ += len(b) + len(json.dumps(j)) // 2
-                    if bytes_ > PAQUETE_MB << 20:
-                        cerrar()
+                    paq.sumar(id_, b, j)
             llenar()
-    cerrar()
+    paq.cerrar()
     print('Resumen:', dict(cuenta), flush=True)
 
 

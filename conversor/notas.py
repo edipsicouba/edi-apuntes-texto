@@ -137,20 +137,20 @@ def poner(rs, marcas, altura):
         r = mejor[1]
         c = propio(m['t'])
         if m['abre']:
-            x0, x1, t = r['l'][0]
+            x0, x1, t, *k = r['l'][0]
             if x0 < m['x0'] - m['al']:
                 continue
-            r['l'][0] = (x0, x1, c + ' ' + t)
+            r['l'][0] = (x0, x1, c + ' ' + t, *k)
         else:
             j = min(range(len(r['l'])), key=lambda j: (abs(r['l'][j][1] - m['x0']) if r['l'][j][0] < m['x0'] else 9e9))
-            x0, x1, t = r['l'][j]
+            x0, x1, t, *k = r['l'][j]
             if x0 >= m['x0'] or abs(x1 - m['x0']) > 1.6 * m['al']:
                 continue
             u, v = PALABRA.match(t), PALABRA.match(m.get('ant') or '')
             if u and v and u.group(2) and u.group(2) == v.group(2) and len(u.group(3)) > len(v.group(3)):
                 t = u.group(1) + u.group(2) + v.group(3)         # lo que sobra es un resto del numerito
             s = re.search(r'[.,;:)\]]$', t) if m['signo'] else None
-            r['l'][j] = (x0, x1, t[:s.start()] + c + t[s.start():] if s else t + c)
+            r['l'][j] = (x0, x1, t[:s.start()] + c + t[s.start():] if s else t + c, *k)
         r['t'] = ' '.join(x[2] for x in r['l'])
         n += 1
     return n

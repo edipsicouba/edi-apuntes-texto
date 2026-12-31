@@ -421,7 +421,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
-    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas)
+    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas, giro=giro)
 
 
 def ocr(im_png, tmp, idioma='spa', psm='3'):
@@ -785,7 +785,7 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
             if not leer and vale(r['bs']) < vale(q['bs']) - (max(8, .04 * len(ws)) if r['red'] else 2):
                 q.update(dud=r['dud'], dis=r['dist'], red=r['red'], lec=r['lecturas'], queda=1)
                 return True
-        q.update(bs=r['bs'], k='c', dud=r['dud'], dis=r['dist'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
+        q.update(bs=r['bs'], k='c', giro=r['giro'], dud=r['dud'], dis=r['dist'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
                  n=sum(len(PALABRA.findall(x['t'])) for b in r['bs'] for x in b))
         return True
     if cons and con_ocr and cola:
@@ -1041,6 +1041,9 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     pags, inf = leer_pdf(pdf, tmp, idioma, con_ocr, limite, cons)
     if not pags:
         raise ValueError('sin páginas')
+    # los renglones como se leyeron, para la ficha; con una marca, las palabras que los dos programas vieron distinto
+    marcar = lambda r: ' '.join('\x01' + x[2] if len(x) > 3 and x[3] else x[2] for x in r['l']) if r.get('l') else r['t']
+    crudas = [[(r['x0'], r['y0'], r['x1'], r['y1'], marcar(r)) for b in q['bs'] for r in b] for q in pags] if cons else None
     ps, imp, cortes, rep = armar(pags, idioma == 'spa')
     volados = sum(len(re.findall(f'[{notas.CIFRA}]+', q['t'])) for x in ps for q in x)
     textos = [notas.visible('\n\n'.join(_md(q) for q in x)) for x in ps]
@@ -1081,6 +1084,12 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
         elif tipos[i] == 'i':
             partes.append('*(página con imágenes, sin texto)*\n')
     md = re.sub(r'\n{3,}', '\n\n', '\n'.join(partes))
+    if cons and os.environ.get('CON_FICHAS'):                    # la página más difícil, en imagen, para revisarla a ojo
+        try:
+            from . import fichas
+            datos['ficha'] = fichas.de_texto(pdf, pags, crudas, datos, id_)
+        except Exception as e:
+            datos['sin_ficha'] = type(e).__name__
     datos.update(seg=round(time.time() - t0, 1), letras=sum(map(len, textos)))
     return md, datos
 
@@ -1105,12 +1114,19 @@ def uno(args):
 class Paquete:
     def __init__(self, parte):
         self.parte, self.n, self.enviados = parte, 0, 0
+        self.fichas = None
+        if os.environ.get('CON_FICHAS'):
+            from . import fichas
+            self.fichas = fichas.Paquete(os.environ.get('TANDA', 'base') + 'f', parte)
         self.vaciar()
 
     def vaciar(self):
         self.md, self.filas, self.bytes = [], [], 0
 
     def sumar(self, id_, md, fila):
+        fi = fila.pop('ficha', None)
+        if fi and self.fichas:
+            self.fichas.sumar(id_, *fi)
         self.filas.append(fila)
         if md:
             self.md.append((id_, md))
@@ -1175,4 +1191,6 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
                       f"{fila.get('seg', 0)} s", flush=True)
             llenar()
     paq.cerrar()
+    if paq.fichas:
+        paq.fichas.cerrar()
     print('Resumen:', dict(cuenta), flush=True)

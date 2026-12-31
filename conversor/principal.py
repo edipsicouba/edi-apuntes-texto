@@ -308,7 +308,7 @@ def base(limite):
     if LIMITE:
         mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
     print(f'Modo md. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
-    base_md.tanda(mia, PARTE, limite, TRABAJOS, cf.ProcessPoolExecutor)
+    base_md.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)
 
 
 def seguro(item):

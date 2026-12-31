@@ -575,9 +575,10 @@ def cabecera(item, datos):
     u = item['usos'][0]
     l = ['---', 'titulo: ' + _yaml(item['titulo']), 'materia: ' + _yaml(u.get('materia', '')), 'catedra: ' + _yaml(u.get('catedra', '')),
          'carrera: ' + _yaml(u.get('carrera', '')), 'seccion: ' + _yaml(u.get('seccion', ''))]
-    otros = [f"{x.get('materia', '')} · {x.get('catedra', '')}" for x in item['usos'][1:]]
+    nombre = lambda x: ' · '.join(v for v in (x.get('materia', ''), x.get('catedra', '')) if v)
+    otros = [n for n in dict.fromkeys(nombre(x) for x in item['usos'][1:]) if n != nombre(u)]
     if otros:
-        l.append('tambien_en: ' + json.dumps(list(dict.fromkeys(otros)), ensure_ascii=False))
+        l.append('tambien_en: ' + json.dumps(otros, ensure_ascii=False))
     l += ['enlace: ' + _yaml(f"https://drive.google.com/file/d/{item['id']}/view"), f"paginas: {datos['paginas']}",
           'texto: ' + _yaml(datos['de_donde']), '---', '', '# ' + item['titulo'], '']
     return '\n'.join(l)

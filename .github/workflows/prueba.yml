@@ -1,0 +1,25 @@
+name: Prueba de velocidad
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+jobs:
+  medir:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Medir
+        run: |
+          sudo apt-get install -y -qq fonts-liberation > /dev/null || true
+          pip install -q numpy pillow onnxruntime openvino
+          mkdir -p /tmp/m && cd /tmp/m
+          B=https://media.githubusercontent.com/media/PT-Perkasa-Pilar-Utama/ppu-paddle-ocr-models/main/recognition
+          curl -sSL -o v6m.onnx "$B/PP-OCRv6_medium_rec.onnx"; curl -sSL -o v6s.onnx "$B/PP-OCRv6_small_rec.onnx"; curl -sSL -o latin.onnx "$B/multi/latin/v5/latin_PP-OCRv5_mobile_rec_infer.onnx"
+          sha256sum *.onnx
+          cd "$GITHUB_WORKSPACE" && MODELOS=/tmp/m python pruebas/velocidad.py v6m.onnx v6s.onnx latin.onnx

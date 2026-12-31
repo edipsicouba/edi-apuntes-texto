@@ -4,6 +4,7 @@ MuPDF junta en un mismo bloque los renglones de dos columnas cuando el PDF los g
 Acá se buscan las calles blancas entre columnas y se lee cada columna entera. Además se mide si una página «tiene
 sentido» (pares de palabras muy comunes que nunca van juntos, palabras que no existen, mayúsculas en mitad de la oración)
 para quedarse con la versión que mejor se lee: la que trae el PDF, la ordenada por columnas o una lectura nueva (OCR)."""
+import base64
 import gzip
 import json
 import os
@@ -72,6 +73,31 @@ def desorden(t):
     return sin_sentido(t)[0] + mayusculas(t)
 
 
+_F = None
+
+
+def fluidez(t):
+    """Cuánto se siguen entre sí las palabras comunes: (pares mirados, suma). En un texto bien escrito cada par vale en
+    promedio +1,6; en palabras puestas al azar, −1,8. Sirve para saber si los renglones están en el orden correcto."""
+    global _F
+    if _F is None:
+        import numpy as np
+        with gzip.open(os.path.join(os.path.dirname(__file__), 'fluidez.json.gz'), 'rt', encoding='utf-8') as f:
+            d = json.load(f)
+        n = len(d['palabras'])
+        _F = ({w: i for i, w in enumerate(d['palabras'])},
+              (np.frombuffer(base64.b64decode(d['tabla']), np.int8).reshape(n, n) / 30).tolist())
+    ix, q = _F
+    w, n, z = fichas(t), 0, 0.0
+    for x, y in zip(w, w[1:]):
+        if x and y:
+            i, j = ix.get(x), ix.get(y)
+            if i is not None and j is not None:
+                n += 1
+                z += q[i][j]
+    return n, round(z, 1)
+
+
 # ---------------------------------------------------------------- columnas
 def _calle(rs, x0, x1, alto_linea):
     """Mejor calle vertical entre x0 y x1: (posición, renglones que la cruzan) o None si no hay dos columnas."""
@@ -101,12 +127,26 @@ def _calle(rs, x0, x1, alto_linea):
     return mejor and (mejor[1], mejor[2])
 
 
+def por_renglon(rs):
+    """Ordena de arriba abajo y, los que están a la misma altura, de izquierda a derecha."""
+    filas = []
+    for r in sorted(rs, key=lambda r: (r['y0'] + r['y1']) / 2):
+        c, al = (r['y0'] + r['y1']) / 2, max(1, r['y1'] - r['y0'])
+        for f in filas[-3:]:
+            if abs(f[0] - c) < .5 * min(f[1], al) and all(min(r['x1'], q['x1']) - max(r['x0'], q['x0']) < .3 * min(r['x1'] - r['x0'], q['x1'] - q['x0']) for q in f[2]):
+                f[2].append(r)
+                break
+        else:
+            filas.append((c, al, [r]))
+    return [r for f in filas for r in sorted(f[2], key=lambda r: r['x0'])]
+
+
 def ordenar(rs, prof=0):
     """Renglones sueltos → grupos en orden de lectura. Donde hay columnas, primero la izquierda entera y después la derecha;
     los títulos y notas que cruzan toda la hoja cortan la página en franjas."""
     if not rs:
         return []
-    rs = sorted(rs, key=lambda r: (r['y0'], r['x0']))
+    rs = por_renglon(rs)
     al = sorted(r['y1'] - r['y0'] for r in rs)[len(rs) // 2] or 10
     x0, x1 = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
     c = _calle(rs, x0, x1, al) if prof < 4 else None

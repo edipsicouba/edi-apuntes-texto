@@ -5,6 +5,7 @@ en el mismo lugar de la hoja. Las lecturas se equivocan en palabras distintas, a
 gana lo que leyeron más, y entre dos parecidas gana la que existe. Lo que ninguna lectura resuelve queda contado como
 palabra dudosa: ese número dice si la página se lee perfecto."""
 import collections
+import difflib
 import gzip
 import json
 import os
@@ -55,6 +56,9 @@ def renglones(ws):
 
 def nucleo(t):
     return ' '.join(x for x in (NUC.match(p).group(1) for p in t.split()) if x)
+
+
+PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
 
 
 class Voto:
@@ -110,6 +114,12 @@ class Voto:
         """cs: [(texto, confianza, peso)] de las lecturas que vieron algo ahí; ant y sig: vecinas ya elegidas o probables.
         Devuelve (texto, dudosa)."""
         antes = [t for t, _, _ in cs]
+        if sum(1 for t in antes if PUNTOS.search(t)) * 2 >= len([t for t in antes if t]) > 0:   # los puntos de un índice
+            for t, c, _ in sorted(cs, key=lambda x: -x[1]):
+                m = re.match(rf'^([{L}][{L}.,;:]*)\s*[.·•…_\-=]{{4,}}', t)
+                if m and self.existe(nucleo(m.group(1))) == 1:
+                    return m.group(1) + ' …', False
+            return '…', False
         cs = self.arreglar(cs)
         g = collections.OrderedDict()
         for t, c, p in cs:
@@ -140,6 +150,13 @@ class Voto:
                     s -= 1.0
             pts[n] = s
         o = sorted(g, key=lambda n: -pts[n])
+        if self.X and ' ' not in o[0] and self.X.z.get(o[0].lower(), 0) < 3.3:
+            for m in o[1:]:
+                if ' ' not in m and self.X.z.get(m.lower(), 0) - self.X.z.get(o[0].lower(), 0) >= 2.2 and self.X.z.get(m.lower(), 0) >= 5 and (
+                        difflib.SequenceMatcher(None, m.lower(), o[0].lower()).ratio() >= .5):
+                    o.remove(m)
+                    o.insert(0, m)
+                    break
         n, a = o[0], g[o[0]]
         tot = sum(b['v'] for b in g.values())
         conf = {k: max((c for t, c, _ in cs if nucleo(t) == k), default=0) for k in g}
@@ -168,8 +185,44 @@ def _sol(a0, a1, b0, b1):
     return min(a1, b1) - max(a0, b0)
 
 
-def _por_columnas(rs):
-    """Los mismos renglones, partidos donde hay un blanco grande y ordenados columna por columna."""
+def registrar(ws, ref):
+    """Corre y estira las palabras de «ws» para que caigan sobre las de «ref». Devuelve (palabras, desvío que queda) o (ws, None)."""
+    pos = {}
+    for w in ref:
+        pos.setdefault(w[4], []).append(w)
+    par = []
+    for w in ws:
+        if len(w[4]) > 3 and w[4] in pos:
+            q = min(pos[w[4]], key=lambda q: abs(w[0] - q[0]) + abs(w[1] - q[1]))
+            if abs(w[0] - q[0]) + abs(w[1] - q[1]) < 25:
+                par.append((w, q))
+    if len(par) < 6:
+        return ws, None
+    med = lambda v: sorted(v)[len(v) // 2]
+    dx, dy = med([q[0] - w[0] for w, q in par]), med([q[1] - w[1] for w, q in par])
+    par = [(w, q) for w, q in par if abs(q[0] - w[0] - dx) < 9 and abs(q[1] - w[1] - dy) < 9]
+
+    def recta(i):
+        import numpy as np
+        a = np.array([[w[i], q[i]] for w, q in par], float)
+        if len(a) < 12 or np.ptp(a[:, 0]) < 120:
+            return 1.0, med([q[i] - w[i] for w, q in par])
+        m, b = np.polyfit(a[:, 0], a[:, 1], 1)
+        r = np.abs(a[:, 1] - m * a[:, 0] - b)
+        a = a[r <= max(1.0, 2.5 * np.median(r))]
+        if len(a) >= 10:
+            m, b = np.polyfit(a[:, 0], a[:, 1], 1)
+        return (m, b) if .97 < m < 1.03 else (1.0, med([q[i] - w[i] for w, q in par]))
+    if not par:
+        return ws, None
+    (ax, bx), (ay, by) = recta(0), recta(1)
+    out = [[w[0] * ax + bx, w[1] * ay + by, w[2] * ax + bx, w[3] * ay + by] + list(w[4:]) for w in ws]
+    res = med([abs(w[0] * ax + bx - q[0]) + abs(w[1] * ay + by - q[1]) for w, q in par])
+    return out, res
+
+
+def _trozos(rs):
+    """Renglones partidos donde hay un blanco grande."""
     tr = []
     for r in rs:
         al, act = max(1, r['y1'] - r['y0']), None
@@ -182,12 +235,40 @@ def _por_columnas(rs):
                 tr.append(act)
     for t in tr:
         t['t'] = ' '.join(w[4] for w in t['w'])
+    return tr
+
+
+def _por_columnas(rs):
+    """Los mismos renglones, partidos donde hay un blanco grande y ordenados columna por columna."""
     out = []
-    for i, g in enumerate(sentido.ordenar(tr)):
-        for r in g:
-            r = dict(r)
-            r['b'] = (i, r['b'][0], r['b'][1])
+    for i, g in enumerate(sentido.ordenar(_trozos(rs))):
+        for r in _por_filas(g):                                  # adentro de cada columna, los pedazos de un renglón van juntos
+            r['b'] = (i, r['b'][1])
             out.append(r)
+    return out
+
+
+def _por_filas(rs):
+    """Los mismos renglones, leídos de margen a margen: para cuando una raya del escaneo parte la hoja en dos falsas columnas."""
+    med = lambda v: sorted(v)[len(v) // 2]
+    tr = [dict(r) for r in rs]
+    for t in tr:
+        t['cy'], t['al'] = med([(w[1] + w[3]) / 2 for w in t['w']]), max(1, med([w[3] - w[1] for w in t['w']]))
+    filas = []
+    for t in sorted(tr, key=lambda t: t['cy']):
+        for f in filas[-4:]:
+            if abs(f['cy'] - t['cy']) < .5 * min(f['al'], t['al']) and all(_sol(t['x0'], t['x1'], q[0], q[1]) < .3 * min(t['x1'] - t['x0'], q[1] - q[0]) for q in f['q']):
+                f['w'] += t['w']
+                f['q'].append((t['x0'], t['x1']))
+                f['x0'], f['x1'], f['y0'], f['y1'] = min(f['x0'], t['x0']), max(f['x1'], t['x1']), min(f['y0'], t['y0']), max(f['y1'], t['y1'])
+                break
+        else:
+            filas.append(dict(w=list(t['w']), q=[(t['x0'], t['x1'])], x0=t['x0'], x1=t['x1'], y0=t['y0'], y1=t['y1'], cy=t['cy'], al=t['al']))
+    out, b = [], 0
+    for i, f in enumerate(filas):
+        if i and f['cy'] - filas[i - 1]['cy'] > 2.1 * med([q['al'] for q in filas]):
+            b += 1
+        out.append(dict(w=sorted(f['w'], key=lambda w: w[0]), x0=f['x0'], y0=f['y0'], x1=f['x1'], y1=f['y1'], b=('f', b)))
     return out
 
 
@@ -202,23 +283,19 @@ def _saltos(rs):
 
 
 def _base(lecturas, V):
-    """Qué lectura manda en el orden de los renglones, tal cual o por columnas: la que tiene más palabras que existen y
-    menos saltos sin sentido. Devuelve (número de lectura, renglones)."""
+    """Qué lectura manda en el orden de los renglones, y si va tal cual, por columnas o de margen a margen: la que tiene más
+    palabras que existen y en la que los renglones se siguen mejor. Devuelve (número de lectura, renglones)."""
     mejor = None
     for j, ws in enumerate(lecturas):
         if not ws:
             continue
         ok = sum(1 for w in ws if len(w[4]) > 2 and V.existe(nucleo(w[4])) == 1)
         rs = renglones(ws)
-        d = sentido.desorden(' '.join(w[4] for r in rs for w in r['w'])) + _saltos(rs)
-        if d:
-            r2 = _por_columnas(rs)
-            d2 = sentido.desorden(' '.join(w[4] for r in r2 for w in r['w'])) + _saltos(r2)
-            if d2 < d:
-                rs, d = r2, d2
-        p = ok - 5 * d
-        if mejor is None or p > mejor[0] * 1.004 + 2:
-            mejor = (p, j, rs)
+        for k, cand in enumerate((rs, _por_columnas(rs), _por_filas(rs))):
+            t = ' '.join(w[4] for r in cand for w in r['w'])
+            p = ok + .8 * sentido.fluidez(t)[1] - 2 * sentido.mayusculas(t) - 2 * _saltos(cand) - (0, 1, 3)[k]
+            if mejor is None or p > mejor[0] + 1:
+                mejor = (p, j, cand)
     return mejor[1:] if mejor else (0, [])
 
 
@@ -246,7 +323,18 @@ def _faltantes(base, sueltas, V):
         arriba = [i for i, r in enumerate(base) if r['y1'] <= y0 + .5 * (y1 - y0) and _sol(r['x0'], r['x1'], x0, x1) > 0]
         i = max(arriba, key=lambda i: base[i]['y1']) + 1 if arriba else 0
         b = base[i - 1]['b'] if i else (base[0]['b'] if base else (0, 0))
-        base.insert(i, dict(w=v, x0=x0, y0=y0, x1=x1, y1=y1, b=b, o=o))
+        base.insert(i, dict(w=v, x0=x0, y0=y0, x1=x1, y1=y1, b=b, o=o, cy=(y0 + y1) / 2, al=max(1, y1 - y0)))
+
+
+def _iguales(a, b, al):
+    """¿Dos celdas seguidas, leídas por lecturas distintas, son la misma palabra? Porque el texto se parece o porque se pisan."""
+    if b['x0'] - a['x1'] > .9 * al:
+        return False
+    t = lambda c: {nucleo(' '.join(w[4] for w in v)).lower() for v in c['v'].values()} - {''}
+    u, v = t(a), t(b)
+    if any(difflib.SequenceMatcher(None, x, y).ratio() >= .6 for x in u for y in v):
+        return True
+    return _sol(a['x0'], a['x1'], b['x0'], b['x1']) > .25 * min(a['x1'] - a['x0'], b['x1'] - b['x0'])
 
 
 def votar(lecturas, P, pesos=None, X=None):
@@ -287,7 +375,9 @@ def votar(lecturas, P, pesos=None, X=None):
                     h = _sol(w[0], w[2], r['x0'], r['x1'])
                     if h < -2.2 * r['al']:
                         continue
-                    c[i] = abs(cw - r['cy']) / r['al'] + (0 if h > 0 else -h / (4 * r['al']))
+                    c[i] = abs(cw - r['cy']) / r['al'] + (0 if h > 0 else 9 - h / (4 * r['al']))
+                if c and min(c.values()) < 9:                    # si pisa algún renglón, los que están al costado no cuentan
+                    c = {i: v for i, v in c.items() if v < 9}
                 cand.append(c)
             moda = collections.Counter(min(c, key=c.get) for c in cand if c)
             for w, c in zip(v, cand):
@@ -306,18 +396,32 @@ def votar(lecturas, P, pesos=None, X=None):
             if b < .6 * len(v) or sum(w[5] for w in v) / len(v) < 60:
                 continue
         cel = []                                                 # celdas: lo que cada lectura vio en el mismo tramo del renglón
-        todas = sorted((w[0], w[2], k, w) for k, v in enumerate(r['o']) for w in v)
+        ref = r['o'][0] or max(r['o'], key=len)
+        corr = []
+        for v in r['o']:
+            ds = sorted(q[0] - w[0] for w in v for q in ref if q[4] == w[4] and abs(q[0] - w[0]) < 1.2 * r['al']) if v and v is not ref else []
+            corr.append(ds[len(ds) // 2] if len(ds) >= 2 else 0.0)
+        todas = sorted((w[0] + corr[k], w[2] + corr[k], k, w) for k, v in enumerate(r['o']) for w in v)
         for x0, x1, k, w in todas:
             if cel:
                 c = cel[-1]
                 s = _sol(x0, x1, c['x0'], c['x1'])
                 # ¿pisa a una palabra de otra lectura de esta celda?
-                toca = any(j != k and _sol(x0, x1, u[0], u[2]) > .34 * min(x1 - x0, u[2] - u[0]) for j, v in c['v'].items() for u in v)
+                toca = any(j != k and _sol(x0, x1, u[0] + corr[j], u[2] + corr[j]) > .34 * min(x1 - x0, u[2] - u[0]) for j, v in c['v'].items() for u in v)
                 if toca and s > 0:
                     c['v'].setdefault(k, []).append(w)
                     c['x1'] = max(c['x1'], x1)
                     continue
             cel.append(dict(x0=x0, x1=x1, v={k: [w]}))
+        i = 0
+        while i + 1 < len(cel):                                  # la misma palabra, corrida, vista por lecturas distintas
+            a, b = cel[i], cel[i + 1]
+            if not set(a['v']) & set(b['v']) and _iguales(a, b, r['al']):
+                a['v'].update(b['v'])
+                a['x0'], a['x1'] = min(a['x0'], b['x0']), max(a['x1'], b['x1'])
+                del cel[i + 1]
+                continue
+            i += 1
         prob = []
         for c in cel:
             cs = [(' '.join(w[4] for w in c['v'][k]), sum(w[5] for w in c['v'][k]) / len(c['v'][k]), pesos[k]) if k in c['v'] else ('', 60.0, pesos[k])

@@ -235,28 +235,34 @@ def _doble(bs):
     return bs
 
 
+def _texto(bs, cuerpo=None):
+    ps, _ = parrafos([[dict(r) for r in b] for b in bs], cuerpo)
+    return ' ¶ '.join(q['t'] for q in ps)
+
+
 def desorden(bs, cuerpo=None):
     """Cuánto de la página no tiene sentido: pares imposibles y mayúsculas en mitad de la oración."""
-    ps, _ = parrafos([[dict(r) for r in b] for b in bs], cuerpo)
-    t = ' ¶ '.join(q['t'] for q in ps)
-    return sentido.sin_sentido(t)[0] + mayusculas(t)
+    return sentido.desorden(_texto(bs, cuerpo))
+
+
+def orden_puntos(bs):
+    """Qué tan bien se siguen los renglones en este orden (más es mejor)."""
+    t = ' '.join(r['t'] for b in bs for r in b)
+    return .8 * sentido.fluidez(t)[1] - 2 * sentido.mayusculas(t)
 
 
 def en_orden(p, nuestra, bs):
-    """La página leída por columnas, si así tiene más sentido que en el orden en que la guarda el PDF."""
+    """La página leída por columnas, si así los renglones se siguen mejor que en el orden en que la guarda el PDF."""
     if sum(len(b) for b in bs) < 6:
-        return bs, False
-    antes = desorden(bs)
-    if not antes:
         return bs, False
     sueltos = [r for b in bloques(p, nuestra, unir=False) for r in b]
     nb = [b for g in sentido.ordenar(sueltos) for b in sentido.en_bloques(g)]
-    if nb and desorden(nb) < antes:
+    if nb and orden_puntos(nb) > orden_puntos(bs) + 4:
         return nb, True
     return bs, False
 
 
-NUESTRO = re.compile(r'apuntes digitales.{0,6}EDI|versión en texto hecha a partir', re.I)
+NUESTRO = re.compile(r'apuntes digitales.{0,6}EDI|versión en texto hecha a partir|(?:scanned|escaneado|digitalizado) (?:by|with|con) cam ?scanner', re.I)
 _LEX = None
 
 
@@ -332,11 +338,10 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
                         giro = antes
         ls = [a]
         if len(vieja) > .6 * len(a) and buenas(vieja) > .55 * buenas(a):   # la capa vieja también vota, si está en su lugar
-            pos = {}
-            for w in a:
-                pos.setdefault(w[4], []).append(w)
-            dif = sorted(min(abs(w[0] - q[0]) + abs(w[1] - q[1]) for q in pos[w[4]]) for w in vieja if len(w[4]) > 5 and w[4] in pos)
-            if len(dif) >= 5 and dif[len(dif) // 2] < 6:
+            vieja, desvio = consenso.registrar(vieja, a)
+            if desvio is not None and desvio < 3.5:
+                for w in vieja:
+                    w[5] = 85.0 if V.existe(consenso.nucleo(w[4])) == 1 else 55.0
                 ls.append(vieja)
         falta = [1, 2]
         if len(ls) < 2:
@@ -356,11 +361,10 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
     if not rs:
         return None
     bs = consenso.en_bloques(rs)
-    antes, orde = desorden(bs), False
-    if antes >= 2:
-        nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
-        if nb and desorden(nb) < antes:
-            bs, orde = nb, True
+    orde = False
+    nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
+    if nb and orden_puntos(nb) > orden_puntos(bs) + 4:
+        bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
     return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde)
@@ -537,6 +541,12 @@ def _unir(a, b, cortes):
             return a + b                                    # palabra compuesta con guion («teórico-práctico»)
         cortes[1] += 1
         return a[:-1] + b
+    m = re.search(rf'([{LET}]{{2,}})[.,·~=_]$', a)
+    if m and n and n.group(1)[:1].islower() and len(m.group(1) + n.group(1)) >= 5:
+        P = palabras()
+        if not P.conocida(m.group(1)) and P.conocida(m.group(1) + n.group(1)) and m.group(1)[-1:].islower():
+            cortes[0] += 1
+            return a[:-1] + b
     return a + ' ' + b
 
 
@@ -670,6 +680,9 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
         hacer = leer or k == 's' and q['k'] == 's'
         if cons and not hacer and k == 'd' and len(ws) >= 25:    # digital: solo si el texto que guarda no se entiende
             q['pro'] = _raras(ws) + desorden(q['bs'])
+            nf, zf = sentido.fluidez(_texto(q['bs']))
+            if nf >= 15 and zf < .8 * nf:                        # los renglones no se siguen: orden roto o palabras que faltan
+                q['pro'] += round(1.6 * nf - zf)
             hacer = q['pro'] >= 5 and q['pro'] >= .03 * len(ws)
         if hacer and (leer or cons):
             cola.append((i, leer, ws))
@@ -694,12 +707,14 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
             return False
         if q['k'] == 'd' and not leer:                           # digital: se cambia solo si la lectura nueva es claramente mejor
             nw = PALABRA.findall(' '.join(x['t'] for b in r['bs'] for x in b))
-            if not (r['buenas'] >= .85 * ok and _raras(nw) + desorden(r['bs']) < .5 * q['pro']):
+            nf, zf = sentido.fluidez(_texto(r['bs']))
+            nuevo = _raras(nw) + desorden(r['bs']) + (round(1.6 * nf - zf) if nf >= 15 and zf < .8 * nf else 0)
+            if not (r['buenas'] >= .85 * ok and nuevo < .5 * q['pro']):
                 return False
         else:                                                    # escaneo: si la capa que traía se entiende mejor, queda esa
             def vale(bs):
                 w = PALABRA.findall(' '.join(x['t'] for b in bs for x in b))
-                return sum(1 for z in w if len(z) > 2 and (P.conocida(z) or z in lexico().v)) - 2 * _raras(w) - 4 * desorden(bs)
+                return sum(1 for z in w if len(z) > 2 and (P.conocida(z) or z in lexico().v)) - 2 * _raras(w) - 4 * desorden(bs) + orden_puntos(bs)
             if not leer and vale(r['bs']) < vale(q['bs']) - 2:
                 q.update(dud=r['dud'], lec=r['lecturas'], queda=1)
                 return True
@@ -927,6 +942,7 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
                  mayus=sum(mayusculas(q['t']) for x in ps for q in x), idioma=idioma_de(' '.join(textos)), clase=clase,
                  de_donde=dd, repetidos=rep, **inf)
     datos['imp'] = sum(sentido.sin_sentido(q['t'])[0] for x in ps for q in x)
+    datos['flu'] = [sentido.fluidez(' ¶ '.join(q['t'] for q in x)) for x in ps]
     if cons:
         datos.update(cons=1, dud=[q.get('dud', 0) for q in pags], arr=sum(q.get('arr', 0) for q in pags),
                      orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),
@@ -1013,6 +1029,8 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
     paq, cuenta = Paquete(parte), collections.Counter()
     if os.environ.get('LECTURA', '') == 'consenso':              # se carga una vez y la comparten todos los procesos
         lexico()
+        sentido.pares()
+        sentido.fluidez('de la')
     with ejecutor(max_workers=trabajos) as ex:
         it, enviados = iter(lista), {}
 

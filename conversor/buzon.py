@@ -232,3 +232,68 @@ def subir_hoja(nombre, ruta):
         return _pedir({'accion': 'subirHoja', 'nombre': nombre, 'imagen': datos}, intentos=2).get('url', '')
     except Exception:
         return ''
+
+
+# ---------------------------------------------------------------- la base en .md (31/12/2026)
+def lista_base():
+    """Todos los textos visibles de la planilla pública (la que lee la web): [clave, sección, título, id, tipo, mb,
+    nombre] y las cátedras {clave: [carrera, materia, cátedra]}."""
+    j = _pedir({'accion': 'listaBase'})
+    return j['textos'], j['catedras']
+
+
+def bajar_publico(id_, destino, tope=1 << 30):
+    """Baja cualquier archivo de la biblioteca pública por su enlace, como lo baja la web."""
+    if LOCAL:
+        import shutil
+        shutil.copy(os.path.join(LOCAL, id_), destino)
+        return True
+    url = f'https://drive.usercontent.google.com/download?id={id_}&export=download&confirm=t'
+    for k in range(4):
+        try:
+            with requests.get(url, stream=True, timeout=300) as r:
+                if r.status_code == 200 and 'html' not in r.headers.get('content-type', ''):
+                    n = 0
+                    with open(destino, 'wb') as f:
+                        for trozo in r.iter_content(1 << 20):
+                            f.write(trozo)
+                            n += len(trozo)
+                            if n > tope:
+                                return False
+                    if n:
+                        return True
+        except requests.RequestException:
+            pass
+        time.sleep(8 * (k + 1))
+    return False
+
+
+def bajar_exportado(id_, cual, formato, destino):
+    """Un documento o una planilla de Google, exportados por su enlace público."""
+    url = f'https://docs.google.com/{cual}/d/{id_}/export?format={formato}'
+    for k in range(3):
+        try:
+            r = requests.get(url, timeout=300)
+            if r.status_code == 200 and r.content[:2] == b'PK':
+                with open(destino, 'wb') as f:
+                    f.write(r.content)
+                return True
+        except requests.RequestException:
+            pass
+        time.sleep(5 * (k + 1))
+    return False
+
+
+def subir_base(nombre, ruta, mime):
+    """Guarda un paquete en la carpeta privada de la base. El buzón abre la subida; el archivo va directo a Drive."""
+    if LOCAL:
+        import shutil
+        shutil.copy(ruta, os.path.join(os.environ['EDI_SALIDA'], nombre))
+        return True
+    md5 = _md5(ruta)
+    for k in range(3):
+        j = _pedir({'accion': 'baseSesion', 'nombre': nombre, 'bytes': os.path.getsize(ruta), 'mime': mime})
+        if _poner(j['a'], ruta) == md5:
+            return True
+        time.sleep(10 * (k + 1))
+    raise RuntimeError('no se pudo guardar el paquete')

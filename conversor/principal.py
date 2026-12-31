@@ -25,6 +25,9 @@ el título (control.py). Los que quedan «Para revisar» llevan una hoja de cont
 
 MODO «limpiar» (30/12/2026): a los textos convertidos les saca el párrafo gris del principio (limpiar.py) y los pone
 en los dos Drives con el mismo ID. No cambia el estado ni la versión escaneada guardada.
+
+MODO «md» (31/12/2026): arma la base de textos en .md (base_md.py) a partir de la biblioteca pública. No cambia ningún
+archivo: los .md y sus datos van en paquetes a una carpeta privada del Drive del EDI.
 """
 import concurrent.futures as cf
 import hashlib
@@ -281,6 +284,33 @@ def controlar(limite):
     print('Resumen:', ', '.join(f'{k}: {v}' for k, v in sorted(cuenta.items())) or 'nada para controlar', flush=True)
 
 
+def base(limite):
+    """Los textos distintos de la biblioteca (uno por archivo, aunque lo usen varias cátedras), repartidos parejo."""
+    from . import base_md
+    textos, cats = buzon.lista_base()
+    por_id = {}
+    for clave, seccion, titulo, id_, tipo, mb, nombre in textos:
+        if CLAVES and 'TODAS' not in CLAVES and clave not in CLAVES:
+            continue
+        c = cats.get(clave) or ['', '', '']
+        x = por_id.setdefault(id_, dict(id=id_, titulo=titulo, tipo=tipo, mb=float(mb or 0), nombre=nombre, usos=[]))
+        x['usos'].append(dict(clave=clave, seccion=seccion, carrera=c[0], materia=c[1], catedra=c[2]))
+    solo = [i for i in os.environ.get('IDS', '').replace(';', ',').split(',') if i.strip()]
+    lista = [x for x in por_id.values() if not solo or x['id'] in solo]
+    # reparto por peso: a cada máquina le toca más o menos lo mismo para bajar
+    carga, mia = [0.0] * PARTES, []
+    for x in sorted(lista, key=lambda x: (-x['mb'], x['id'])):
+        k = min(range(PARTES), key=lambda i: (carga[i], i))
+        carga[k] += x['mb'] + 1.5
+        if k == PARTE:
+            mia.append(x)
+    mia.sort(key=lambda x: x['mb'])
+    if LIMITE:
+        mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
+    print(f'Modo md. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
+    base_md.tanda(mia, PARTE, limite, TRABAJOS, cf.ProcessPoolExecutor)
+
+
 def seguro(item):
     if MODO == 'escaneo':
         try:
@@ -319,6 +349,8 @@ def main():
         return
     if MODO == 'control':
         return controlar(limite)
+    if MODO == 'md':
+        return base(limite)
     lista = buzon.pendientes('escaneo', CLAVES) if MODO in ('escaneo', 'limpiar') else buzon.pendientes(MODO)
     if MODO == 'limpiar':
         lista = [x for x in lista if x.get('estado') == 'Convertido']

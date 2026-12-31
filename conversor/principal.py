@@ -28,6 +28,10 @@ en los dos Drives con el mismo ID. No cambia el estado ni la versión escaneada 
 
 MODO «md» (31/12/2026): arma la base de textos en .md (base_md.py) a partir de la biblioteca pública. No cambia ningún
 archivo: los .md y sus datos van en paquetes a una carpeta privada del Drive del EDI.
+
+MODO «consenso» (31/12/2026): segunda lectura para esa misma base, solo de los textos de «segunda.json.gz» (los que tienen
+páginas escaneadas y los digitales que guardan mal su texto). Cada página se lee varias veces y se vota palabra por palabra
+(consenso.py). Tampoco cambia ningún archivo.
 """
 import concurrent.futures as cf
 import hashlib
@@ -297,17 +301,27 @@ def base(limite):
         x['usos'].append(dict(clave=clave, seccion=seccion, carrera=c[0], materia=c[1], catedra=c[2]))
     solo = [i for i in os.environ.get('IDS', '').replace(';', ',').split(',') if i.strip()]
     lista = [x for x in por_id.values() if not solo or x['id'] in solo]
-    # reparto por peso: a cada máquina le toca más o menos lo mismo para bajar
+    peso = lambda x: x['mb'] + 1.5
+    if MODO == 'consenso':                                    # segunda lectura: solo los textos de la lista (páginas a leer e idioma)
+        os.environ['LECTURA'] = 'consenso'
+        import gzip
+        import json
+        with gzip.open(os.path.join(os.path.dirname(__file__), 'segunda.json.gz'), 'rt', encoding='utf-8') as f:
+            seg = json.load(f)
+        hay = {x['id']: x for x in lista}
+        lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=n, idioma=l) for i, (n, l) in seg.items()]
+        peso = lambda x: x['pags'] + 1.0                      # el reparto sale solo de la lista: igual en todas las máquinas
+    # reparto por peso: a cada máquina le toca más o menos el mismo trabajo
     carga, mia = [0.0] * PARTES, []
-    for x in sorted(lista, key=lambda x: (-x['mb'], x['id'])):
+    for x in sorted(lista, key=lambda x: (-peso(x), x['id'])):
         k = min(range(PARTES), key=lambda i: (carga[i], i))
-        carga[k] += x['mb'] + 1.5
-        if k == PARTE:
+        carga[k] += peso(x)
+        if k == PARTE and not x.get('falta'):
             mia.append(x)
-    mia.sort(key=lambda x: x['mb'])
+    mia.sort(key=peso)
     if LIMITE:
         mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
-    print(f'Modo md. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
+    print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
     base_md.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)
 
 
@@ -349,7 +363,7 @@ def main():
         return
     if MODO == 'control':
         return controlar(limite)
-    if MODO == 'md':
+    if MODO in ('md', 'consenso'):
         return base(limite)
     lista = buzon.pendientes('escaneo', CLAVES) if MODO in ('escaneo', 'limpiar') else buzon.pendientes(MODO)
     if MODO == 'limpiar':

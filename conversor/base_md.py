@@ -23,6 +23,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unicodedata
 import zipfile
@@ -30,16 +31,17 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, clasificar
+from . import buzon, clasificar, consenso, sentido
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
-VERSION = 1
+VERSION = 2
 MARCA = 'Apuntes digitales | EDI Psicología UBA'
 CABECERAS_NUESTRAS = ('Apuntes digitales | EDI Psicología UBA', 'Apuntes digitales · EDI Psicología UBA',
                       'Versión en texto hecha a partir del escaneo')
 MINIMO = 15                                             # menos palabras que estas: se mira si la página tiene letras sin leer
 OCR_MAX_SEG = float(os.environ.get('OCR_MAX_SEG', '5400'))   # tope de OCR por archivo
+CONS_MAX_SEG = float(os.environ.get('CONS_MAX_SEG', '14000'))
 PAQUETE_MB = 12                                         # texto sin comprimir por paquete
 FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
@@ -165,7 +167,7 @@ def _dict(p):
     return [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
 
 
-def bloques(p, nuestra):
+def bloques(p, nuestra, unir=True):
     """Bloques de la página, cada uno con sus renglones: [{'t', 'x0', 'y0', 'x1', 'y1', 'c' (cuerpo), 'n' (negrita)}].
     En nuestros escaneos mejorados se usa solo la capa que pusimos (la última): el original puede traer otra vieja."""
     out = []
@@ -182,6 +184,7 @@ def bloques(p, nuestra):
     if not sentidos:
         return out
     sentido = sentidos.most_common(1)[0][0]
+    vistos = set()
     for b in bs:
         ren = []
         for l in b['lines']:
@@ -199,7 +202,12 @@ def bloques(p, nuestra):
                 x0, y0, x1, y1 = y0, p.rect.width - x1, y1, p.rect.width - x0
             r = dict(t=t, x0=x0, y0=y0, x1=x1, y1=y1, c=sum(s['size'] * len(s['text']) for s in sp) / n,
                      n=sum(len(s['text']) for s in sp if s['flags'] & 16 or 'bold' in s['font'].lower()) > .8 * n)
-            if ren:                                       # el mismo renglón partido por un espacio grande
+            if len(t) > 3:                                # el mismo renglón impreso dos veces (sombras y negritas simuladas)
+                q = (t, round(x0 / 3), round(y0 / 3))
+                if any((t, q[1] + i, q[2] + j) in vistos for i in (-1, 0, 1) for j in (-1, 0, 1)):
+                    continue
+                vistos.add(q)
+            if ren and unir:                              # el mismo renglón partido por un espacio grande
                 a = ren[-1]
                 sol = min(a['y1'], r['y1']) - max(a['y0'], r['y0'])
                 if sol > .6 * min(a['y1'] - a['y0'], r['y1'] - r['y0']) and r['x0'] >= a['x1'] - 2:
@@ -225,6 +233,137 @@ def _doble(bs):
             if len(u & v) > .75 * min(len(u), len(v)):
                 return bs[i + 1:]
     return bs
+
+
+def desorden(bs, cuerpo=None):
+    """Cuánto de la página no tiene sentido: pares imposibles y mayúsculas en mitad de la oración."""
+    ps, _ = parrafos([[dict(r) for r in b] for b in bs], cuerpo)
+    t = ' ¶ '.join(q['t'] for q in ps)
+    return sentido.sin_sentido(t)[0] + mayusculas(t)
+
+
+def en_orden(p, nuestra, bs):
+    """La página leída por columnas, si así tiene más sentido que en el orden en que la guarda el PDF."""
+    if sum(len(b) for b in bs) < 6:
+        return bs, False
+    antes = desorden(bs)
+    if not antes:
+        return bs, False
+    sueltos = [r for b in bloques(p, nuestra, unir=False) for r in b]
+    nb = [b for g in sentido.ordenar(sueltos) for b in sentido.en_bloques(g)]
+    if nb and desorden(nb) < antes:
+        return nb, True
+    return bs, False
+
+
+NUESTRO = re.compile(r'apuntes digitales.{0,6}EDI|versión en texto hecha a partir', re.I)
+_LEX = None
+
+
+def lexico():
+    global _LEX
+    if _LEX is None:
+        _LEX = consenso.Lexico(palabras())
+    return _LEX
+
+
+def sentido_de(p):
+    """Hacia dónde está escrita la página según su capa de texto: (1, 0) derecha, (0, -1) de abajo hacia arriba…"""
+    c = collections.Counter()
+    for b in _dict(p):
+        for l in b['lines']:
+            c[(round(l['dir'][0]), round(l['dir'][1]))] += sum(len(s['text']) for s in l['spans'])
+    return c.most_common(1)[0][0] if c and c.most_common(1)[0][1] > 20 else None
+
+
+CANDADO = threading.RLock()                             # MuPDF no admite dos hilos a la vez
+
+
+def por_consenso(p, tmp, idioma='spa', capa=True):
+    """Lee la página de nuevo y se queda con lo que coincide con la capa que ya traía. Si algo no cierra, la lee otra vez con
+    otro modelo o a otro tamaño (hasta tres). Devuelve dict(bs, dud, arr, buenas, lecturas, orde) o None."""
+    import cv2
+    P, X = palabras(), (lexico() if idioma == 'spa' else None)
+    V = consenso.Voto(P, X)
+    buenas = lambda ws: sum(1 for w in ws if len(w[4]) > 2 and V.existe(consenso.nucleo(w[4])) == 1)
+    with CANDADO:
+        num, ancho, alto = p.number, p.rect.width, p.rect.height
+        dx, dy = sentido_de(p) or (1, 0)
+        for _ in range(p.rotation // 90 if sentido_de(p) else 0):  # la capa habla de la hoja sin girar; la imagen ya sale girada
+            dx, dy = -dy, dx
+        vieja = []
+        if capa:
+            for w in p.get_text('words'):
+                q = pymupdf.Rect(w[:4]) * p.rotation_matrix
+                vieja.append([q.x0, q.y0, q.x1, q.y1, w[4], 85.0, (w[5], 0, w[6])])
+    giro = {(1, 0): 0, (0, -1): -1, (0, 1): 1, (-1, 0): 2}.get((dx, dy), 0)
+    if giro:
+        vieja = []
+    ruta = os.path.join(tmp, f'c{num}.pgm')
+
+    def imagen(dpi):
+        lado = ancho * alto * (dpi / 72) ** 2
+        if lado > 45e6:
+            dpi = int(dpi * (45e6 / lado) ** .5)
+        with CANDADO:
+            pix = p.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
+            g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
+        cv2.imwrite(ruta, np.rot90(g, giro) if giro else g)
+        return dpi
+
+    def lectura(n):
+        m, dpi, ex = consenso.LECTURAS[n]
+        return consenso.leer(ruta, m, imagen(dpi), ex, idioma)
+    try:
+        a = lectura(0)
+        if buenas(a) < 12:                                       # ¿estará de costado o al revés?
+            with CANDADO:
+                letras = tinta(p)[1]
+            if letras >= 150:
+                from . import escaneo
+                imagen(200)
+                rot = escaneo.orientacion(cv2.imread(ruta, 0), tmp)
+                if rot:
+                    antes, giro = giro, (giro + escaneo.CUARTOS[rot]) % 4
+                    b = lectura(0)
+                    if buenas(b) > buenas(a):
+                        a, vieja = b, []
+                    else:
+                        giro = antes
+        ls = [a]
+        if len(vieja) > .6 * len(a) and buenas(vieja) > .55 * buenas(a):   # la capa vieja también vota, si está en su lugar
+            pos = {}
+            for w in a:
+                pos.setdefault(w[4], []).append(w)
+            dif = sorted(min(abs(w[0] - q[0]) + abs(w[1] - q[1]) for q in pos[w[4]]) for w in vieja if len(w[4]) > 5 and w[4] in pos)
+            if len(dif) >= 5 and dif[len(dif) // 2] < 6:
+                ls.append(vieja)
+        falta = [1, 2]
+        if len(ls) < 2:
+            ls.append(lectura(falta.pop(0)))
+        while True:
+            rs, dud, n, arr, pide = consenso.votar(ls, P, None, X)
+            if not falta:
+                break
+            raras = sum(1 for r in rs for w in PALABRA.findall(r['t']) if len(w) > 3 and w.islower() and not (X.existe(w) if X else P.conocida(w)))
+            if not dud and not pide and raras <= max(1, .012 * n):
+                break
+            ls.append(lectura(falta.pop(0)))
+    finally:
+        if os.path.exists(ruta):
+            os.remove(ruta)
+    rs = [r for r in rs if not NUESTRO.search(r['t'])]
+    if not rs:
+        return None
+    bs = consenso.en_bloques(rs)
+    antes, orde = desorden(bs), False
+    if antes >= 2:
+        nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
+        if nb and desorden(nb) < antes:
+            bs, orde = nb, True
+    tx = ' '.join(r['t'] for r in rs)
+    ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
+    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde)
 
 
 def ocr(im_png, tmp, idioma='spa', psm='3'):
@@ -441,28 +580,63 @@ def medir(texto):
     return len(ws), raras, mez, sig
 
 
-COMUNES = set('''el la los las un una lo al del de en con por para sin sobre entre desde hasta según y e o u ni que como
-cuando donde mientras si no se es son era está este esta estos estas ese esa su sus pero sino aunque porque pues también'''.split())
-
-
-def mayusculas(texto):
-    """Palabra común con mayúscula después de una en minúscula y sin punto: huella de renglones mezclados."""
-    toks = texto.split()
-    return sum(1 for a, b in zip(toks, toks[1:])
-               if re.fullmatch(r'[a-záéíóúüñ]{2,}', a) and b[:1].isupper() and b.lower() in COMUNES and b[1:].islower())
+mayusculas = sentido.mayusculas
 
 
 # ---------------------------------------------------------------- un archivo
-def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None):
+def _raras(ws):
+    """Palabras en minúscula que no existen (ni en las listas ni en el vocabulario técnico) y letras sueltas."""
+    P, v = palabras(), lexico().v
+    return (sum(1 for w in ws if len(w) > 1 and w.islower() and not P.conocida(w) and w not in v) +
+            sum(1 for w in ws if len(w) == 1 and w.lower() not in 'aeouy'))
+
+
+def _ocr_simple(p, q, ws, tmp, idioma):
+    """Una sola lectura, a 300 puntos por pulgada (y girada, si estaba de costado)."""
+    i, P = p.number, palabras()
+    try:
+        png = os.path.join(tmp, f'o{i}.png')
+        pix = p.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
+        if pix.w * pix.h > 60_000_000:
+            pix = p.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
+        pix.save(png)
+        nb = ocr(png, tmp, idioma)
+        nt = PALABRA.findall(' '.join(r['t'] for b in nb for r in b))
+        buenas = sum(1 for w in nt if len(w) > 2 and P.conocida(w))
+        if buenas < 12 and q.get('letras', 0) >= 150:            # ¿estará de costado?
+            from . import escaneo
+            g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
+            rot = escaneo.orientacion(g, tmp)
+            if rot:
+                import cv2
+                cv2.imwrite(png, np.rot90(g, escaneo.CUARTOS[rot]))
+                nb2 = ocr(png, tmp, idioma)
+                nt2 = PALABRA.findall(' '.join(r['t'] for b in nb2 for r in b))
+                if sum(1 for w in nt2 if len(w) > 2 and P.conocida(w)) > buenas:
+                    nb, nt = nb2, nt2
+                    buenas = sum(1 for w in nt if len(w) > 2 and P.conocida(w))
+        os.remove(png)
+        antes = sum(1 for w in ws if len(w) > 2 and P.conocida(w))
+        if buenas > max(3, antes):
+            q.update(bs=nb, k='o', n=len(nt))
+        elif q.get('malas') is None:
+            q['k'] = 'i' if q.get('letras', 0) < 150 else 'x'
+    except Exception as e:
+        q['k'] = 'x'
+        q['falla'] = type(e).__name__
+
+
+def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
     """Páginas del PDF: [{'k' (tipo), 'bs' (bloques), 'alto', …}].
-    Tipo: d digital · s escaneo con su capa · o leída acá · b en blanco · i imagen sin letras · x con letras y sin leer."""
+    Tipo: d digital · s escaneo con su capa · o leída acá · c leída por consenso · b en blanco · i imagen sin letras ·
+    x con letras y sin leer. «cons»: las páginas escaneadas, y las digitales que guardan mal su texto, se leen por consenso."""
     d = pymupdf.open(ruta)
     if d.needs_pass and not d.authenticate(''):
         raise ValueError('tiene contraseña')
     prod = ((d.metadata or {}).get('producer') or '')
     nuestra = 'edi-apuntes-texto' in prod
     P = palabras()
-    pags, t0 = [], time.time()
+    pags, t0, cola = [], time.time(), []
     for i in range(len(d)):
         p = d[i]
         try:
@@ -474,7 +648,7 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None):
         vis = clasificar.texto_visible(p) if not nuestra else 0
         img = clasificar.cobertura_imagen(p)
         k = 's' if (nuestra or (img > .6 and vis < 200)) else 'd'
-        q = dict(k=k, bs=bs, alto=(p.rect.height if p.rect.height >= p.rect.width or True else p.rect.width), n=len(ws))
+        q = dict(k=k, bs=bs, alto=p.rect.height, n=len(ws))
         leer = False
         if len(ws) < MINIMO:
             tin, letras = tinta(p)
@@ -485,46 +659,71 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None):
                 q['k'] = 'i' if len(ws) == 0 else k
             else:
                 leer = True
-        elif k == 'd' and len(ws) >= 25:
-            malas = sum(1 for w in ws if not P.conocida(w))
-            if malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
-                leer = True                                  # la letra se ve bien, pero el texto que guarda es basura
-                q['malas'] = malas / len(ws)
-        if leer:
-            if con_ocr and (limite is None or time.time() < limite) and time.time() - t0 < OCR_MAX_SEG:
-                try:
-                    png = os.path.join(tmp, f'o{i}.png')
-                    pix = p.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
-                    if pix.w * pix.h > 60_000_000:
-                        pix = p.get_pixmap(dpi=150, colorspace=pymupdf.csGRAY)
-                    pix.save(png)
-                    nb = ocr(png, tmp, idioma)
-                    nt = PALABRA.findall(' '.join(r['t'] for b in nb for r in b))
-                    buenas = sum(1 for w in nt if len(w) > 2 and P.conocida(w))
-                    if buenas < 12 and q.get('letras', 0) >= 150:        # ¿estará de costado?
-                        from . import escaneo
-                        g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w)
-                        rot = escaneo.orientacion(g, tmp)
-                        if rot:
-                            import cv2
-                            cv2.imwrite(png, np.rot90(g, escaneo.CUARTOS[rot]))
-                            nb2 = ocr(png, tmp, idioma)
-                            nt2 = PALABRA.findall(' '.join(r['t'] for b in nb2 for r in b))
-                            if sum(1 for w in nt2 if len(w) > 2 and P.conocida(w)) > buenas:
-                                nb, nt = nb2, nt2
-                                buenas = sum(1 for w in nt if len(w) > 2 and P.conocida(w))
-                    os.remove(png)
-                    antes = sum(1 for w in ws if len(w) > 2 and P.conocida(w))
-                    if buenas > max(3, antes):
-                        q.update(bs=nb, k='o', n=len(nt))
-                    elif q.get('malas') is None:
-                        q['k'] = 'i' if q.get('letras', 0) < 150 else 'x'
-                except Exception as e:
-                    q['k'] = 'x'
-                    q['falla'] = type(e).__name__
-            else:
-                q['k'] = 'x'
+        elif k == 'd':
+            q['bs'], q['orde'] = en_orden(p, nuestra, bs)
+            if len(ws) >= 25:
+                malas = sum(1 for w in ws if not P.conocida(w))
+                if malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
+                    leer = True                                  # la letra se ve bien, pero el texto que guarda es basura
+                    q['malas'] = malas / len(ws)
         pags.append(q)
+        hacer = leer or k == 's' and q['k'] == 's'
+        if cons and not hacer and k == 'd' and len(ws) >= 25:    # digital: solo si el texto que guarda no se entiende
+            q['pro'] = _raras(ws) + desorden(q['bs'])
+            hacer = q['pro'] >= 5 and q['pro'] >= .03 * len(ws)
+        if hacer and (leer or cons):
+            cola.append((i, leer, ws))
+
+    def a_tiempo(tope):
+        return (limite is None or time.time() < limite) and time.time() - t0 < tope
+
+    def releer(x):
+        i, leer, ws = x
+        q = pags[i]
+        if not a_tiempo(CONS_MAX_SEG):
+            return False
+        try:
+            with CANDADO:
+                p = d[i]
+            r = por_consenso(p, tmp, idioma, capa=len(ws) >= MINIMO and q['k'] == 's')
+        except Exception as e:
+            q['falla'] = type(e).__name__
+            return False
+        ok = sum(1 for w in ws if len(w) > 2 and P.conocida(w))
+        if not r:
+            return False
+        if q['k'] == 'd' and not leer:                           # digital: se cambia solo si la lectura nueva es claramente mejor
+            nw = PALABRA.findall(' '.join(x['t'] for b in r['bs'] for x in b))
+            if not (r['buenas'] >= .85 * ok and _raras(nw) + desorden(r['bs']) < .5 * q['pro']):
+                return False
+        else:                                                    # escaneo: si la capa que traía se entiende mejor, queda esa
+            def vale(bs):
+                w = PALABRA.findall(' '.join(x['t'] for b in bs for x in b))
+                return sum(1 for z in w if len(z) > 2 and (P.conocida(z) or z in lexico().v)) - 2 * _raras(w) - 4 * desorden(bs)
+            if not leer and vale(r['bs']) < vale(q['bs']) - 2:
+                q.update(dud=r['dud'], lec=r['lecturas'], queda=1)
+                return True
+        q.update(bs=r['bs'], k='c', dud=r['dud'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
+                 n=sum(len(PALABRA.findall(x['t'])) for b in r['bs'] for x in b))
+        return True
+    if cons and con_ocr and cola:
+        hilos = min(os.cpu_count() or 1, 4) if len(cola) > 40 else 1   # los libros grandes, varias páginas a la vez
+        lexico()
+        if hilos > 1:
+            import concurrent.futures as cf
+            with cf.ThreadPoolExecutor(hilos) as ex:
+                hechas = list(ex.map(releer, cola))
+        else:
+            hechas = [releer(x) for x in cola]
+        cola = [x for x, h in zip(cola, hechas) if not h]
+    for i, leer, ws in cola:
+        if leer:
+            if con_ocr and a_tiempo(OCR_MAX_SEG if not cons else CONS_MAX_SEG):
+                _ocr_simple(d[i], pags[i], ws, tmp, idioma)
+            else:
+                pags[i]['k'] = 'x'
+        elif cons and pags[i]['k'] == 's':
+            pags[i]['sola'] = 1                                  # quedó con la capa que traía, sin otra lectura que la confirme
     toc = []
     try:
         toc = d.get_toc()
@@ -534,10 +733,22 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None):
     return pags, dict(productor=prod[:60], nuestra=nuestra, indice=len(toc))
 
 
-def armar(pags):
+# «lo» subrayado se lee «To»: en mitad de una oración en castellano no hay otra cosa que pueda ser
+LO = re.compile(r'\b((?:de|a|en|por|con|que|y|es|todo|sobre|entre|para|no|si|se|como|del) )To (?!be\b|the\b|a\b|an\b|have\b|do\b|make\b)([a-záéíóúñ]{3,})')
+
+
+def armar(pags, castellano=True):
     """Texto de cada página, ya limpio, y los datos de cortes y encabezados."""
     rep = encabezados([(q['bs'], q['alto']) for q in pags]) if len(pags) >= 4 else []
     nums = []
+    todo = ' '.join(r['t'] for q in pags if q['k'] == 'd' for b in q['bs'] for r in b)
+    if sentido.tildes(todo)[1]:
+        for q in pags:
+            if q['k'] == 'd':
+                q['mac'] = True
+                for b in q['bs']:
+                    for r in b:
+                        r['t'] = sentido.de_mac(r['t'])
     for q in pags:
         q['bs'], n = sacar_bordes(q['bs'], q['alto'], rep)
         nums.append(n)
@@ -554,6 +765,12 @@ def armar(pags):
         ps, co = parrafos(q['bs'], cuerpo if q['k'] == 'd' else None)
         cortes[0] += co[0]
         cortes[1] += co[1]
+        if q['k'] == 'c' and castellano:                     # las palabras que el guion partía ya están enteras: último repaso
+            X = lexico()
+            for x in ps:
+                v = [X.ficha(t, True) if len(t) > 3 else (t, False) for t in x['t'].split(' ')]
+                q['arr'] = q.get('arr', 0) + sum(1 for _, b in v if b)
+                x['t'] = LO.sub(r'\1lo \2', ' '.join(a for a, _ in v))
         if ant and ps:                                       # la palabra cortada entre dos páginas queda en la primera
             m = re.search(rf'([{LET}]+)-$', ant[-1]['t'])
             n = re.match(rf'^([{LET}]+)([.,;:]?)\s*', ps[0]['t'])
@@ -597,7 +814,7 @@ def _pandoc(ruta, de):
     return unicodedata.normalize('NFC', t).strip()
 
 
-def convertir(item, tmp, limite=None, con_ocr=True):
+def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     """Devuelve (texto .md, datos). Levanta ValueError si el archivo no es un texto."""
     t0 = time.time()
     tipo, id_ = item['tipo'], item['id']
@@ -609,11 +826,11 @@ def convertir(item, tmp, limite=None, con_ocr=True):
         ruta += '.' + cual[1]
         if not buzon.bajar_exportado(id_, cual[0], cual[1], ruta):
             raise IOError('no se pudo bajar')
-    elif not buzon.bajar_publico(id_, ruta):
+    elif not buzon.bajar_publico(id_, ruta, (3 if cons else 1) << 30):
         raise IOError('no se pudo bajar')
     with open(ruta, 'rb') as f:
         magia = f.read(8)
-    idioma = 'fra' if item['usos'][0].get('clave') == 'PS-839' else 'spa'
+    idioma = item.get('idioma') or ('fra' if item['usos'][0].get('clave') == 'PS-839' else 'spa')
     clase, pdf = None, None
     if magia[:5] == b'%PDF-' or magia.lstrip()[:4] == b'%PDF':
         clase, pdf = 'pdf', ruta
@@ -691,17 +908,17 @@ def convertir(item, tmp, limite=None, con_ocr=True):
             f.write(im.convert_to_pdf())
     if not pdf:
         raise ValueError('no se pudo abrir')
-    pags, inf = leer_pdf(pdf, tmp, idioma, con_ocr, limite)
+    pags, inf = leer_pdf(pdf, tmp, idioma, con_ocr, limite, cons)
     if not pags:
         raise ValueError('sin páginas')
-    ps, imp, cortes, rep = armar(pags)
+    ps, imp, cortes, rep = armar(pags, idioma == 'spa')
     textos = ['\n\n'.join(_md(q) for q in x) for x in ps]
     med = [medir(' '.join(q['t'] for q in x)) for x in ps]
     tipos = ''.join(q['k'] for q in pags)
     c = collections.Counter(tipos)
-    if c['s'] + c['o'] + c['x'] == 0:
+    if c['s'] + c['o'] + c['c'] + c['x'] == 0:
         dd = 'digital'
-    elif c['d'] > c['s'] + c['o'] + c['x']:
+    elif c['d'] > c['s'] + c['o'] + c['c'] + c['x']:
         dd = 'digital con páginas escaneadas'
     else:
         dd = 'escaneo leído con OCR'
@@ -709,6 +926,12 @@ def convertir(item, tmp, limite=None, con_ocr=True):
                  m={i: m[2][:60] for i, m in enumerate(med) if m[2]}, s=[m[3] for m in med], cortes=cortes,
                  mayus=sum(mayusculas(q['t']) for x in ps for q in x), idioma=idioma_de(' '.join(textos)), clase=clase,
                  de_donde=dd, repetidos=rep, **inf)
+    datos['imp'] = sum(sentido.sin_sentido(q['t'])[0] for x in ps for q in x)
+    if cons:
+        datos.update(cons=1, dud=[q.get('dud', 0) for q in pags], arr=sum(q.get('arr', 0) for q in pags),
+                     orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),
+                     lec=dict(collections.Counter(q.get('lec', 0) for q in pags if q['k'] == 'c')), solas=sum(1 for q in pags if q.get('sola')),
+                     quedan=sum(1 for q in pags if q.get('queda')))
     fallas = [q['falla'] for q in pags if q.get('falla')]
     if fallas:
         datos['fallas'] = fallas[:5]
@@ -732,9 +955,10 @@ def convertir(item, tmp, limite=None, con_ocr=True):
 # ---------------------------------------------------------------- la tanda
 def uno(args):
     item, limite, con_ocr = args
+    cons = os.environ.get('LECTURA', '') == 'consenso'
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            md, datos = convertir(item, tmp, limite, con_ocr)
+            md, datos = convertir(item, tmp, limite, con_ocr, cons)
             estado = 'ok'
         except ValueError as e:
             md, datos, estado = None, {}, 'no: ' + str(e)[:80]
@@ -787,6 +1011,8 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
     """Hace los textos de esta máquina y sube los paquetes. Los que pesan menos van primero."""
     import concurrent.futures as cf
     paq, cuenta = Paquete(parte), collections.Counter()
+    if os.environ.get('LECTURA', '') == 'consenso':              # se carga una vez y la comparten todos los procesos
+        lexico()
     with ejecutor(max_workers=trabajos) as ex:
         it, enviados = iter(lista), {}
 

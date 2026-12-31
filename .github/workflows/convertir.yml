@@ -108,6 +108,7 @@ jobs:
           SOLO_NUEVOS: ${{ github.event_name == 'schedule' && '1' || '' }}
           IDS: ${{ inputs.ids || '' }}
           TANDA: ${{ inputs.tanda || 'base' }}
+          CON_FICHAS: ${{ inputs.modo == 'consenso' && '1' || '' }}
           HILOS_ESCANEO: '2'
           OMP_THREAD_LIMIT: '1'
         run: python -m conversor.principal

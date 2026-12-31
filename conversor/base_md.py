@@ -179,9 +179,10 @@ def _spans(sp):
             c[round(s['size'], 1)] += len(s['text'].strip())
     cuerpo = c.most_common(1)[0][0] if c else 0
     out = []
-    for s in sp:
+    for i, s in enumerate(sp):
         t = s['text']
-        if s['flags'] & 1 and s['size'] < .93 * cuerpo and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
+        sigue = next((x['text'] for x in sp[i + 1:] if x['text']), ' ')[:1]   # «Introducci4n»: una letra mal guardada, no una nota
+        if s['flags'] & 1 and s['size'] < .93 * cuerpo and not (sigue.isalpha() and not t.endswith(' ')) and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
             t = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), t)
         out.append(t)
     return ''.join(out)
@@ -815,9 +816,26 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
 
 
 # «lo» subrayado se lee «To»: en mitad de una oración en castellano no hay otra cosa que pueda ser
+LETRA_NUM = re.compile(rf'(?<![\w-])([{LET}]*[a-záéíóúñü])(\d)([a-záéíóúñü][{LET}]*)(?![\w-])|(?<![\w-])([A-ZÁÉÍÓÚÑÜ]{{2,}})(\d)([A-ZÁÉÍÓÚÑÜ]+)(?![\w-])')
+
+
+def _letra(m):
+    """«Introducci4n»: un PDF que guarda mal una letra. Se cambia solo si hay una única palabra posible."""
+    a, _, z = m.group(1, 2, 3) if m.group(1) else m.group(4, 5, 6)
+    if len(a + z) < 5:
+        return m.group()
+    X = lexico()
+    v = [c for c in 'aáeéiíoóuúñbcdfghjklmnpqrstvxyz' if X.es((a + c + z).lower())]
+    if len(v) > 1:                                           # dos que solo difieren en la tilde: la más usada
+        b = {c.translate(consenso.ACENTOS) for c in v}
+        v = [max(v, key=lambda c: X.z.get((a + c + z).lower(), 0))] if len(b) == 1 else v
+    return a + (v[0].upper() if a.isupper() else v[0]) + z if len(v) == 1 else m.group()
+
+
 LO = re.compile(r'\b((?:de|a|en|por|con|que|y|es|todo|sobre|entre|para|no|si|se|como|del) )To (?!be\b|the\b|a\b|an\b|have\b|do\b|make\b)([a-záéíóúñ]{3,})')
 
 
+MOTA = re.compile(r'(?<!, )\b(de|del|la|el|los|las|en|con|por|un|una|al|su|sus|se|que)[.;:] (?=[a-záéíóúñA-ZÁÉÍÓÚÑ]{2,})')   # «del. Programa»: ninguna oración termina así
 # «libro 111», «tomo 11»: números romanos leídos como unos
 ROMANO = re.compile(r'\b([Ll]ibro|[Tt]omo|[Cc]apítulo|[Cc]ap\.|[Ss]iglo|[Pp]arte|[Vv]olumen|[Vv]ol\.|[Aa]cto|[Tt]ítulo|[Ss]ección|[Gg]rado|Congreso|Juan Pablo|Napoleón|Guerra) (111|11)\b(?![.,]?\d)')
 
@@ -862,7 +880,10 @@ def armar(pags, castellano=True):
                     continue
                 v = [X.ficha(t, True) if len(t) > 3 else (t, False) for t in x['t'].split(' ')]
                 q['arr'] = q.get('arr', 0) + sum(1 for _, b in v if b)
-                x['t'] = ROMANO.sub(_romano, LO.sub(r'\1lo \2', ' '.join(a for a, _ in v)))
+                x['t'] = ROMANO.sub(_romano, LO.sub(r'\1lo \2', MOTA.sub(r'\1 ', ' '.join(a for a, _ in v))))
+        if castellano:
+            for x in ps:
+                x['t'] = LETRA_NUM.sub(_letra, x['t'])
         pie = next((k for k, x in enumerate(ps) if k and notas.ABRE.match(x['t'])), len(ps))
         for k, x in enumerate(ps):
             x['pie'] = k >= pie                              # las notas al pie no cortan la oración que sigue en la otra hoja

@@ -143,7 +143,7 @@ class Voto:
             a['t'][t] += 1 + c / 1000
         if len(g) == 1:
             n, a = next(iter(g.items()))
-            t = self._signos(a['t'].most_common(1)[0][0], cs)
+            t = self._signos(a['t'].most_common(1)[0][0], cs, sigue)
             self.arreglos += t not in antes
             return t, (n != '' and a['v'] == 1 and self.existe(n) < 1)
         _, imp = sentido.pares()
@@ -206,13 +206,13 @@ class Voto:
                             dud = True
         elif not n:                                              # gana «no hay nada», pero alguna vio una palabra con seguridad
             dud = any(self.existe(k) == 1 and len(k) > 3 and conf[k] >= 85 for k in g if k)
-        t = self._signos(a['t'].most_common(1)[0][0], cs)
+        t = self._signos(a['t'].most_common(1)[0][0], cs, sigue)
         self.arreglos += t not in antes
         return t, dud
 
-    def _signos(self, t, cs):
+    def _signos(self, t, cs, sigue=False):
         """Los signos que van pegados a la palabra, como los vio la red: con fotocopias malas, Tesseract toma motas por puntos y
-        confunde puntos con comas cinco veces más (medido con textos conocidos). De Tesseract quedan las comillas curvas."""
+        confunde puntos con comas cinco veces más (medido con textos conocidos). De Tesseract quedan las comillas curvas y las rayas largas."""
         if not self.peso_red or not nucleo(t) or ' ' in t:
             return t
         r = next((x for x, _, p in cs if p == self.peso_red and x and nucleo(x)), None)
@@ -231,6 +231,8 @@ class Voto:
             if len(u) == len(v) and u:
                 it = iter(u)
                 y = ''.join(next(it) if w in '"\'' else w for w in y)
+            if not sigue and '-' in y and re.search('[—–]', x):       # la raya larga, que la red dibuja como guion
+                y = y.replace('-', re.search('[—–]', x).group(), 1)
             out.append(y)
         return out[0] + a.group(2) + out[1]
 
@@ -777,6 +779,9 @@ class Lexico:
             u, v = self.nucleo(m.group(1), firme), self.nucleo(m.group(3), firme)
             if self.existe(u) and self.existe(v):
                 return a + u + m.group(2) + ' ' + v + z, True
+        m = re.fullmatch(rf"([{L}]{{2,}})[.,:;'’`´·]([{L}]{{3,}})", c)     # «Se'realizó», «de:que»: una mota entre dos palabras
+        if m and m.group(1).lower() not in ('qu', 'jusqu', 'lorsqu', 'puisqu', 'dell', 'all', 'sull', 'nell', 'dall') and self.es(m.group(1).lower()) and self.es(m.group(2).lower()):
+            return a + m.group(1) + (' ' if c[len(m.group(1))] in "'’`´·" else c[len(m.group(1))] + ' ') + m.group(2) + z, True
         d = self.nucleo(c, firme) if re.fullmatch(rf"[{L}0-9]+", c) else c
         return a + d + z, d != c
 

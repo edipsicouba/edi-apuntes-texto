@@ -98,6 +98,34 @@ def fluidez(t):
     return n, round(z, 1)
 
 
+def sigue(a, b):
+    """Cuánto va la palabra «b» después de «a» (de −4 a +4), si las dos son de las 700 más comunes; si no, 0."""
+    if _F is None:
+        fluidez('')
+    ix, q = _F
+    i, j = ix.get(a), ix.get(b)
+    return q[i][j] if i is not None and j is not None else 0.0
+
+
+FUNCION = {
+    'es': set('el los las una con por para como pero más del que se su sus este esta entre también sin sobre cuando muy ya y en es al lo no'.split()),
+    'en': set('the and of to in is that for with as are was this which from be not have has their they but his were an or it by on at we'.split()),
+    'fr': set('le les des et est dans une qui pour pas sur au plus par ce avec sont cette mais ses aux nous leur être du ne il'.split()),
+    'pt': set('o os uma em não com dos das ao são mais seu sua pelo pela também já foi ser quando muito e da do'.split()),
+    'it': set('il gli di che non della sono più nel alla anche dei questo delle si ha è e degli dal'.split()),
+}
+
+
+def en_castellano(ws, antes=True):
+    """¿Estas palabras están en castellano? Si no hay de qué agarrarse, lo mismo que el renglón de antes."""
+    ws = [w.lower().strip('.,;:()«»"“”¿?¡!') for w in ws]
+    n = {l: sum(1 for w in ws if w in v) for l, v in FUNCION.items()}
+    otro = max(v for l, v in n.items() if l != 'es')
+    if max(n['es'], otro) < 2 or n['es'] == otro:
+        return antes
+    return n['es'] > otro
+
+
 # ---------------------------------------------------------------- columnas
 def _calle(rs, x0, x1, alto_linea):
     """Mejor calle vertical entre x0 y x1: (posición, renglones que la cruzan) o None si no hay dos columnas."""

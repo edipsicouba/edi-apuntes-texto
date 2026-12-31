@@ -4,6 +4,7 @@ Cada página se lee varias veces, con dos modelos de Tesseract y a distintos tam
 en el mismo lugar de la hoja. Las lecturas se equivocan en palabras distintas, así que casi siempre alcanza con votar:
 gana lo que leyeron más, y entre dos parecidas gana la que existe. Lo que ninguna lectura resuelve queda contado como
 palabra dudosa: ese número dice si la página se lee perfecto."""
+import bisect
 import collections
 import difflib
 import gzip
@@ -58,6 +59,7 @@ def nucleo(t):
     return ' '.join(x for x in (NUC.match(p).group(1) for p in t.split()) if x)
 
 
+PARTES = re.compile(rf"^([^\w{L}]*)(.*?)([^\w{L}]*)$", re.S)
 PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
 
 
@@ -69,19 +71,29 @@ class Voto:
         self.cache = {}
         self.arreglos = 0
         self.pide = 0                                            # lugares donde haría falta otra lectura para decidir
+        self.distintas = 0                                       # palabras que Tesseract y la red leyeron distinto
+        self.castellano = True                                   # el renglón que se está leyendo
+        self.peso_red = None
+        self._fuerte = 1.0
 
     def conocida(self, w):
         return self.X.existe(w) if self.X else self.P.conocida(w)
 
     def arreglar(self, cs):
-        """Cada lectura con sus palabras arregladas (solo lo que no deja dudas) antes de votar."""
-        if not self.X:
+        """Cada lectura con sus palabras arregladas (solo lo que no deja dudas) antes de votar. Lo que dos lecturas vieron igual
+        se toca apenas; y una palabra arreglada pesa menos que una que ya estaba bien."""
+        if not self.X or not self.castellano:
             return cs
-        firme = len({t for t, _, _ in cs}) == 1 and min(c for _, c, _ in cs) > 80
+        n = collections.Counter(t for t, _, _ in cs if t)
         out = []
         for t, c, p in cs:
+            firme = n[t] >= 2 or len(n) == 1 and c > 80
             v = [self.X.ficha(x, firme) for x in t.split()]
-            out.append((' '.join(a for a, _ in v), c - (6 if any(b for _, b in v) else 0), p))
+            if any(b for _, b in v):
+                r = ' '.join(a for a, _ in v)
+                solo_tilde = r.translate(ACENTOS) == t.translate(ACENTOS)
+                t, c, p = r, c - (2 if solo_tilde else 6), p * (1.0 if solo_tilde else .6)
+            out.append((t, c, p))
         return out
 
     def existe(self, s):
@@ -110,9 +122,10 @@ class Voto:
             self.cache[s] = r
         return r
 
-    def elegir(self, cs, ant, sig):
-        """cs: [(texto, confianza, peso)] de las lecturas que vieron algo ahí; ant y sig: vecinas ya elegidas o probables.
-        Devuelve (texto, dudosa)."""
+    def elegir(self, cs, ant, sig, empieza=False, resto=None, sigue=False):
+        """cs: [(texto, confianza, peso)] de las lecturas que vieron algo ahí; ant y sig: vecinas ya elegidas o probables;
+        empieza: puede ir con mayúscula; resto: el pedazo que quedó en el renglón de arriba («ra» de «ra-zón»); sigue: la
+        palabra se corta acá. Devuelve (texto, dudosa)."""
         antes = [t for t, _, _ in cs]
         if sum(1 for t in antes if PUNTOS.search(t)) * 2 >= len([t for t in antes if t]) > 0:   # los puntos de un índice
             for t, c, _ in sorted(cs, key=lambda x: -x[1]):
@@ -130,17 +143,28 @@ class Voto:
             a['t'][t] += 1 + c / 1000
         if len(g) == 1:
             n, a = next(iter(g.items()))
-            t = a['t'].most_common(1)[0][0]
+            t = self._signos(a['t'].most_common(1)[0][0], cs)
             self.arreglos += t not in antes
             return t, (n != '' and a['v'] == 1 and self.existe(n) < 1)
         _, imp = sentido.pares()
         pts = {}
+        largo = max((sum(c.isalnum() for c in n) for n, a in g.items() if n and self.existe(n) == 1 and a['p'] >= .6 * self._fuerte), default=0)
         for n, a in g.items():
             e = self.existe(n) if n else 0
+            if n and resto and ' ' not in n:                     # ¿completa la palabra que empezó arriba?
+                e = 1 if self.conocida(resto + n) else min(e, 0)
+            elif n and sigue:
+                e = max(e, 0) if ' ' not in n else e
             s = a['p'] + (1.15 if e == 1 and n else 0) - (.7 if e == -1 else 0) - (.35 if not n else 0)
             if e == 1 and n and self.X:                          # entre dos que existen pesa un poco cuál se usa más
                 s += .13 * min(self.X.z.get(q, 2.0) for q in re.split(r"[^\w]+", n.lower()) if q)
+            if n and self.peso_red and sum(c.isalnum() for c in n) < .62 * largo:   # perdió un pedazo («para» por «paradójico»)
+                s -= 1.0
+            if '-' in n and any(m != n and m.replace(' ', '-') == n for m in g):    # «El-tema»: una mota entre dos palabras
+                s -= .7
             x = n.lower().split()
+            if x and self.castellano:                            # y cuál va mejor con las vecinas
+                s += .15 * ((sentido.sigue(ant, x[0]) if ant else 0) + (sentido.sigue(x[-1], sig) if sig else 0))
             if x:
                 if ant and (ant, x[0]) in imp:
                     s -= .8
@@ -157,6 +181,12 @@ class Voto:
                     o.remove(m)
                     o.insert(0, m)
                     break
+        if self.peso_red and len(o) > 1:
+            o = self._parecidas(o, g, cs, pts, ant, sig)
+            if not empieza and o[0][:1] in 'CKMOPSUVWXYZ' and not o[0][1:2].isupper():   # «Y sus»: letras que se dibujan igual; si alguna la vio minúscula
+                b = next((m for m in o[1:] if m == o[0][:1].lower() + o[0][1:]), None)
+                if b:
+                    o = [b] + [m for m in o if m != b]
         n, a = o[0], g[o[0]]
         tot = sum(b['v'] for b in g.values())
         conf = {k: max((c for t, c, _ in cs if nucleo(t) == k), default=0) for k in g}
@@ -176,9 +206,74 @@ class Voto:
                             dud = True
         elif not n:                                              # gana «no hay nada», pero alguna vio una palabra con seguridad
             dud = any(self.existe(k) == 1 and len(k) > 3 and conf[k] >= 85 for k in g if k)
-        t = a['t'].most_common(1)[0][0]
+        t = self._signos(a['t'].most_common(1)[0][0], cs)
         self.arreglos += t not in antes
         return t, dud
+
+    def _signos(self, t, cs):
+        """Los signos que van pegados a la palabra, como los vio la red: con fotocopias malas, Tesseract toma motas por puntos y
+        confunde puntos con comas cinco veces más (medido con textos conocidos). De Tesseract quedan las comillas curvas."""
+        if not self.peso_red or not nucleo(t) or ' ' in t:
+            return t
+        r = next((x for x, _, p in cs if p == self.peso_red and x and nucleo(x)), None)
+        if r is None or ' ' in r:
+            return t
+        a, b = PARTES.match(t), PARTES.match(r)
+        if self.existe(b.group(2)) == -1 or difflib.SequenceMatcher(None, a.group(2).lower(), b.group(2).lower()).ratio() < .5:
+            return t
+        out = []
+        for x, y in ((a.group(1), b.group(1)), (a.group(3), b.group(3))):
+            if x == y:
+                out.append(y)
+                continue
+            u = [w for w in x if w in '“”‘’„«»']                 # la misma comilla, mejor dibujada
+            v = [w for w in y if w in '"\'']
+            if len(u) == len(v) and u:
+                it = iter(u)
+                y = ''.join(next(it) if w in '"\'' else w for w in y)
+            out.append(y)
+        return out[0] + a.group(2) + out[1]
+
+    def _parecidas(self, o, g, cs, pts, ant, sig):
+        """Confusiones conocidas de cada programa: la red pierde la tilde de la «í» y una de dos letras iguales seguidas («lama»);
+        Tesseract lee «m» donde dice «rn» («permitimos» por «permitirnos») y «H» o «M» donde dice «ll» («Hamar»)."""
+        c = {}
+        for t in {nucleo(t) for t, _, _ in cs} - {''}:
+            for a in ('H', 'M', 'l', 'U', 'tl', 'il', 'Il', 'ti', 'll'):
+                if t.startswith(a) and self.X and self.X.z.get('ll' + t[len(a):], 0) >= 3.8:
+                    c.setdefault('ll' + t[len(a):], set()).add(t)
+        for y, v in c.items():
+            if len(v) >= 2 and nucleo(o[0]) in v and o[0] != y:
+                g.setdefault(y, dict(v=len(v), p=1.0, t=collections.Counter({y: 1})))
+                pts.setdefault(y, 0)
+                return [y] + [x for x in o if x != y]
+        n = o[0]
+        if self.existe(n) == 1:
+            for t, _, p in cs:
+                m = nucleo(t)
+                if p == self.peso_red and m != n and 'rn' in m and m.replace('rn', 'm') == n and self.existe(m) == 1:
+                    return [m] + [x for x in o if x != m]
+        if ' ' in n or not n:
+            return o
+        ns = n.lower().translate(ACENTOS)
+        for m in o[1:]:
+            if ' ' in m or not m or self.existe(m) != 1:
+                continue
+            ms = m.lower().translate(ACENTOS)
+            otra = [c for t, c, p in cs if nucleo(t) == m and p != self.peso_red]
+            de_red = any(nucleo(t) == n and p == self.peso_red for t, c, p in cs)
+            if ms == ns and m.lower() != n.lower() and self.castellano and self.X:
+                def vale(w):                                     # quién la vio (la red vale menos), cuánto se usa y qué tiene al lado
+                    v = sum((.6 if p == self.peso_red else 1.0) * (.55 + .45 * c / 100) for t, c, p in cs if nucleo(t).lower() == w)
+                    return (v + .35 * self.X.z.get(w, 2.0) + .3 * ((sentido.sigue(ant, w) if ant else 0) + (sentido.sigue(w, sig) if sig else 0)) -
+                            (2 if self.existe(w) < 1 else 0))
+                if vale(m.lower()) > vale(n.lower()):
+                    o = [m] + [x for x in o if x != m]
+                    n, ns = m, ms
+            elif len(m) == len(n) + 1 and de_red and otra and max(otra) >= 55 and re.sub(r'(.)\1', r'\1', ms) == re.sub(r'(.)\1', r'\1', ns):
+                o = [m] + [x for x in o if x != m]
+                n, ns = m, ms
+        return o
 
 
 def _sol(a0, a1, b0, b1):
@@ -282,9 +377,10 @@ def _saltos(rs):
     return n
 
 
-def _base(lecturas, V):
+def _base(lecturas, V, red=None):
     """Qué lectura manda en el orden de los renglones, y si va tal cual, por columnas o de margen a margen: la que tiene más
-    palabras que existen y en la que los renglones se siguen mejor. Devuelve (número de lectura, renglones)."""
+    palabras que existen y en la que los renglones se siguen mejor. La de la red neuronal lleva ventaja: encuentra mejor los
+    renglones torcidos, doblados o sucios. Devuelve (número de lectura, renglones)."""
     mejor = None
     for j, ws in enumerate(lecturas):
         if not ws:
@@ -294,9 +390,35 @@ def _base(lecturas, V):
         for k, cand in enumerate((rs, _por_columnas(rs), _por_filas(rs))):
             t = ' '.join(w[4] for r in cand for w in r['w'])
             p = ok + .8 * sentido.fluidez(t)[1] - 2 * sentido.mayusculas(t) - 2 * _saltos(cand) - (0, 1, 3)[k]
+            if j == red:
+                p += 4 + .1 * ok
             if mejor is None or p > mejor[0] + 1:
                 mejor = (p, j, cand)
     return mejor[1:] if mejor else (0, [])
+
+
+def _eje(ws, al):
+    """Por dónde pasa el centro de un renglón: puntos (x, y), suavizados con las palabras vecinas."""
+    p = sorted(((w[0] + w[2]) / 2, (w[1] + w[3]) / 2, w[2] - w[0]) for w in ws)
+    out = []
+    for i, (x, _, _) in enumerate(p):
+        v = [q for q in p[max(0, i - 2):i + 3] if abs(q[0] - x) < 9 * al]
+        t = sum(q[2] for q in v) or 1
+        out.append((sum(q[0] * q[2] for q in v) / t, sum(q[1] * q[2] for q in v) / t))
+    return out
+
+
+def _altura(eje, x):
+    """La altura del renglón en «x»; más allá de las puntas, sigue la inclinación del último tramo (hasta un poco)."""
+    if len(eje) == 1:
+        return eje[0][1]
+    i = bisect.bisect(eje, (x, 0))
+    i = min(max(i, 1), len(eje) - 1)
+    (x0, y0), (x1, y1) = eje[i - 1], eje[i]
+    if x1 - x0 < 1:
+        return (y0 + y1) / 2
+    t = (x - x0) / (x1 - x0)
+    return y0 + min(max(t, -1.5), 2.5) * (y1 - y0)
 
 
 def _faltantes(base, sueltas, V):
@@ -323,7 +445,8 @@ def _faltantes(base, sueltas, V):
         arriba = [i for i, r in enumerate(base) if r['y1'] <= y0 + .5 * (y1 - y0) and _sol(r['x0'], r['x1'], x0, x1) > 0]
         i = max(arriba, key=lambda i: base[i]['y1']) + 1 if arriba else 0
         b = base[i - 1]['b'] if i else (base[0]['b'] if base else (0, 0))
-        base.insert(i, dict(w=v, x0=x0, y0=y0, x1=x1, y1=y1, b=b, o=o, cy=(y0 + y1) / 2, al=max(1, y1 - y0)))
+        al = max(1, sorted(w[3] - w[1] for w in v)[len(v) // 2])
+        base.insert(i, dict(w=v, x0=x0, y0=y0, x1=x1, y1=y1, b=b, o=o, cy=(y0 + y1) / 2, al=al))
 
 
 def _iguales(a, b, al):
@@ -337,24 +460,48 @@ def _iguales(a, b, al):
     return _sol(a['x0'], a['x1'], b['x0'], b['x1']) > .25 * min(a['x1'] - a['x0'], b['x1'] - b['x0'])
 
 
-def votar(lecturas, P, pesos=None, X=None):
+def _cero(t, ant, empieza):
+    """Un cero suelto entre palabras es la «o»."""
+    return ('O' if empieza else 'o') if t == '0' and (ant and not ant.isdigit() or empieza) else t
+
+
+def _mancha(c, V, firme):
+    """Una celda que la red neuronal no vio: ¿es suciedad de la hoja? Vale como palabra si existe, tiene al menos tres letras y
+    la vio una lectura firme con seguridad, o dos de las otras."""
+    v = {k: (nucleo(' '.join(w[4] for w in ws)), sum(w[5] for w in ws) / len(ws)) for k, ws in c['v'].items()}
+    if any(firme[k] and re.fullmatch(r'\d{1,4}', n) and cf >= 75 for k, (n, cf) in v.items()):
+        return False                                             # números de página y llamadas al pie
+    buenas = [(k, cf) for k, (n, cf) in v.items() if len(n) >= 3 and V.existe(n) == 1]
+    return not (any(firme[k] and cf >= 60 for k, cf in buenas) or len(buenas) >= 2)
+
+
+def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
     """lecturas: listas de palabras (la primera manda en el orden de los renglones). Devuelve (renglones, dudosas, palabras):
-    cada renglón es {'t', x0, y0, x1, y1, 'b', 'd' (dudosas)}."""
+    cada renglón es {'t', x0, y0, x1, y1, 'b', 'd' (dudosas)}. «red»: cuál es la de la red neuronal, si está; entonces las
+    primeras «firmes» deciden qué hay en la hoja, y las que siguen solo ayudan a elegir."""
     V = Voto(P, X)
     pesos = list(pesos or [1.0] * len(lecturas))
     lecturas = list(lecturas)
-    i, base = _base(lecturas, V)
+    firme = [red is None or k < firmes for k in range(len(lecturas))]
+    es_red = [k == red for k in range(len(lecturas))]
+    i, base = _base([l if f else [] for l, f in zip(lecturas, firme)], V, red)
     if i:
-        lecturas.insert(0, lecturas.pop(i))
-        pesos.insert(0, pesos.pop(i))
+        for v in (lecturas, pesos, firme, es_red):
+            v.insert(0, v.pop(i))
+    red = es_red.index(True) if True in es_red else None
+    V.peso_red = pesos[red] if red is not None else None
+    V._fuerte = max(pesos)
+    otro = next((k for k, f in enumerate(firme) if f and k != red), None)
     for r in base:
         r['o'] = [r['w']] + [[] for _ in lecturas[1:]]
-    # a qué renglón de la base cae cada palabra de las otras lecturas: el de centro más cercano, y si hay dos cerca, el que
-    # eligió la mayoría de las palabras de su mismo renglón (el subrayado agranda las cajas y confunde renglones vecinos)
+    # a qué renglón de la base cae cada palabra de las otras lecturas: el de centro más cercano a esa altura de la hoja (los
+    # renglones pueden venir torcidos o doblados), y si hay dos cerca, el que eligió la mayoría de las palabras de su mismo
+    # renglón (el subrayado agranda las cajas y confunde renglones vecinos)
     med = lambda v: sorted(v)[len(v) // 2]
     for r in base:
         r['cy'], r['al'] = med([(w[1] + w[3]) / 2 for w in r['w']]), max(1, med([w[3] - w[1] for w in r['w']]))
-    ys = sorted(range(len(base)), key=lambda i: base[i]['cy'])
+        r['eje'] = _eje(r['w'], r['al'])
+        r['ymin'], r['ymax'] = min(y for _, y in r['eje']), max(y for _, y in r['eje'])
     sueltas = []
     for k, ws in enumerate(lecturas[1:], 1):
         grupos = {}
@@ -364,18 +511,17 @@ def votar(lecturas, P, pesos=None, X=None):
             cand = []
             hm = max(1, med([w[3] - w[1] for w in v]))
             for w in v:
-                cw, c = (w[1] + w[3]) / 2, {}
-                for i in ys:
-                    r = base[i]
+                cw, xw, c = (w[1] + w[3]) / 2, (w[0] + w[2]) / 2, {}
+                for i, r in enumerate(base):
                     tope = .75 * max(r['al'], hm)
-                    if r['cy'] < cw - tope:
+                    if not r['ymin'] - 2 * tope < cw < r['ymax'] + 2 * tope:
                         continue
-                    if r['cy'] > cw + tope:
-                        break
                     h = _sol(w[0], w[2], r['x0'], r['x1'])
                     if h < -2.2 * r['al']:
                         continue
-                    c[i] = abs(cw - r['cy']) / r['al'] + (0 if h > 0 else 9 - h / (4 * r['al']))
+                    dy = abs(cw - _altura(r['eje'], xw))
+                    if dy <= tope:
+                        c[i] = dy / r['al'] + (0 if h > 0 else 9 - h / (4 * r['al']))
                 if c and min(c.values()) < 9:                    # si pisa algún renglón, los que están al costado no cuentan
                     c = {i: v for i, v in c.items() if v < 9}
                 cand.append(c)
@@ -384,13 +530,15 @@ def votar(lecturas, P, pesos=None, X=None):
                 if not c:
                     sueltas.append((k, w))
                     continue
-                i = max(c, key=lambda j: (moda[j] - 1.5 * c[j], -c[j])) if len(c) > 1 else next(iter(c))
-                base[i]['o'][k].append(w)
+                o = sorted(c, key=c.get)
+                if len(o) > 1 and c[o[1]] - c[o[0]] < .3:
+                    o = sorted(c, key=lambda j: (-(moda[j] - 1.5 * c[j]), c[j]))
+                base[o[0]]['o'][k].append(w)
     _faltantes(base, sueltas, V)
-    out, dud, n = [], 0, 0
+    out, dud, n, cast, corte, fin = [], 0, 0, True, '', True
     for r in base:
         vieron = [k for k, v in enumerate(r['o']) if v]
-        if len(vieron) == 1 and len(lecturas) > 2:               # lo vio una sola lectura: rayas, sellos, letra manuscrita
+        if len(vieron) == 1 and (len(lecturas) > 2 or red is not None) and vieron[0] != red:   # lo vio una sola lectura: rayas, sellos, letra manuscrita
             v = r['o'][vieron[0]]
             b = sum(1 for w in v if V.existe(nucleo(w[4])) == 1 and len(nucleo(w[4])) > 2)
             if b < .6 * len(v) or sum(w[5] for w in v) / len(v) < 60:
@@ -423,6 +571,8 @@ def votar(lecturas, P, pesos=None, X=None):
                 continue
             i += 1
         prob = []
+        if red is not None and red in vieron:                    # manchitas que Tesseract toma por letras y la red no vio
+            cel = [c for c in cel if red in c['v'] or not _mancha(c, V, firme)]
         for c in cel:
             cs = [(' '.join(w[4] for w in c['v'][k]), sum(w[5] for w in c['v'][k]) / len(c['v'][k]), pesos[k]) if k in c['v'] else ('', 60.0, pesos[k])
                   for k in vieron]
@@ -431,15 +581,24 @@ def votar(lecturas, P, pesos=None, X=None):
         for cs in prob:
             m = collections.Counter(nucleo(t) for t, _, _ in cs).most_common(1)[0][0]
             rap.append(m.lower().split())
-        sal, lug, ds, ant = [], [], 0, ''
+        cast = sentido.en_castellano([w for m in rap for w in m], cast)
+        if red is not None and red in vieron and otro in vieron:
+            for c in cel:
+                u, v = (nucleo(' '.join(w[4] for w in c['v'].get(k, ()))).lower() for k in (red, otro))
+                V.distintas += u != v
+        sal, lug, ds, ant, empieza = [], [], 0, '', fin
         for i, cs in enumerate(prob):
             sig = rap[i + 1][0] if i + 1 < len(rap) and rap[i + 1] else ''
-            t, d = V.elegir(cs, ant, sig)
+            # el pedazo de una palabra cortada al final del renglón no se arregla: se mira cuando está entera
+            sigue = i == len(prob) - 1 and sum(t.endswith(('-', '¬')) for t, _, _ in cs) * 2 >= len(cs)
+            V.castellano = cast and not sigue and not (corte and i == 0)
+            t, d = V.elegir([(_cero(t, ant, empieza), c, p) for t, c, p in cs], ant, sig, empieza, corte if i == 0 else None, sigue)
             if t:
                 sal.append(t)
                 lug.append((cel[i]['x0'], cel[i]['x1'], t))
                 q = nucleo(t).lower().split()
                 ant = q[-1] if q and not re.search(r'[.,;:!?)»”"]$', t) else ''
+                empieza = bool(re.search(r'[.:!?…"“«”»(\-–—]$', t)) or not q
                 n += len(q)
             ds += d
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
@@ -447,11 +606,18 @@ def votar(lecturas, P, pesos=None, X=None):
         if buenas < 2 and (not cf or sum(cf) / len(cf) < 72):
             lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3] if buenas else []
             sal, ds = [x[2] for x in lug], 0
+        if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
+            q = [nucleo(x) for x in sal if len(nucleo(x)) > 1]
+            if sum(1 for x in q if V.existe(x) == 1) < max(1, .7 * len(q)):
+                sal, ds = [], 0
         t = ' '.join(sal)
         if t:
-            out.append(dict(t=t, x0=r['x0'], y0=r['y0'], x1=r['x1'], y1=r['y1'], b=r['b'], d=ds, c=r['y1'] - r['y0'], n=False, l=lug))
+            m = re.search(rf'([{L}]+)-$', t)
+            corte, fin = m.group(1) if m else '', bool(re.search(r'[.:!?…»”")]$', t))
+            out.append(dict(t=t, x0=r['x0'], y0=r['y0'], x1=r['x1'], y1=r['y1'], b=r['b'], d=ds, c=r['y1'] - r['y0'], n=False, l=lug,
+                            eje=r.get('eje') or [(r['x0'], (r['y0'] + r['y1']) / 2), (r['x1'], (r['y0'] + r['y1']) / 2)], id=r['w'][0][6] if r['w'] else None))
             dud += ds
-    return out, dud, n, V.arreglos, V.pide
+    return out, dud, n, V.arreglos, V.pide, V.distintas
 
 
 def en_bloques(rs):
@@ -499,6 +665,10 @@ class Lexico:
                 k = w.translate(ACENTOS)
                 if k not in self.esq or z > self.z[self.esq[k]]:
                     self.esq[k] = w
+        with gzip.open(os.path.join(os.path.dirname(__file__), 'tildes.json.gz'), 'rt', encoding='utf-8') as f:
+            self.til = json.load(f)                                      # palabras que en los textos digitales van siempre con tilde
+        self.til.update(titulo='título', limite='límite')
+        self.dic = {}
         self.vec = {}
         for k, w in self.esq.items():
             if len(k) >= 8 and self.z[w] >= 2.6:
@@ -508,6 +678,17 @@ class Lexico:
 
     def existe(self, w):
         return self.P.conocida(w) or w.lower() in self.v
+
+    def es(self, w):
+        """¿Está en el diccionario de castellano?"""
+        r = self.dic.get(w)
+        if r is None:
+            try:
+                r = self.P.dic.dic[0][1].lookup(w)
+            except Exception:
+                r = True
+            self.dic[w] = r
+        return r
 
     def _forma(self, de, a):
         if de.isupper() and len(de) > 1:
@@ -524,12 +705,26 @@ class Lexico:
     def _nucleo(self, c, firme):
         if len(c) < 3:
             return c
+        if re.search(r'[a-záéíóúñ]I(?=[a-záéíóúñ]|$)', c):               # «VictorIa»
+            for q in 'il':
+                d = re.sub(r'(?<=[a-záéíóúñ])I(?=[a-záéíóúñ]|$)', q, c)
+                if self.existe(d):
+                    return d
         m = re.match(r'^[JIlTPF1|]([A-ZÁÉÍÓÚÑ][a-záéíóúñ]+)$', c)       # una raya del margen pegada a la mayúscula
         if m and self.existe(m.group(1)) and not (c[0] in 'TPF' and len(m.group(1)) < 3):
             return m.group(1)
+        x = c.lower()
+        if x in self.til and not c.isupper():                            # «psicologia»: solo le falta la tilde
+            return self._forma(c, self.til[x])
+        if c.isalpha() and len(x) >= 4 and not c.isupper():
+            k = x.translate(ACENTOS)
+            b = self.esq.get(k)
+            if k != x and not self.es(x) and (self.es(k) or b == k):      # «casí»: le sobra
+                return self._forma(c, k)
+            if k == x and b and b != x and self.z[b] >= 2.6 and c.islower() and not self.es(x) and self.es(b) and self.z.get(x, 0) < self.z[b] - .5:
+                return self._forma(c, b)
         if self.existe(c):
             return c
-        x = c.lower()
         letras = c.isalpha()
         if letras:
             b = self.esq.get(x.translate(ACENTOS)) or ('ñ' in x and self.esq.get(x.translate(ACENTOS).replace('ñ', 'n')))
@@ -548,14 +743,14 @@ class Lexico:
                     if y and self.z[y] >= (2.6 if len(x) >= 7 else 3.0) and self.z[y] > bz and len(y) >= 4:
                         best, bz = y, self.z[y]
                     i = x.find(a, i + 1)
-            if best and (letras is False or len(x) >= 6 or bz >= 4):
+            if best and (letras is False or len(x) >= 6 or bz >= 4) and (bz >= 4 or not c[:1].isupper()):
                 return self._forma(c, best)
         if letras and len(x) >= 5 and not (c[:1].isupper() and len(x) < 8):
             for i in range(1, len(x)):
                 a, b = x[:i], x[i:]
                 if (a in CORTAS_SP and self.z.get(b, 0) >= 3.6 and len(b) >= 4) or (b in CORTAS_SP and len(b) >= 2 and self.z.get(a, 0) >= 3.6 and len(a) >= 4):
                     return self._forma(c, a) + ' ' + b
-        if letras and not firme and len(x) >= 8:
+        if letras and not firme and len(x) >= 8 and not c[:1].isupper():     # un apellido no se cambia por una palabra parecida
             s = x.translate(ACENTOS)
             cand = set(self.vec.get(s, ()))
             for i in range(len(s)):

@@ -31,24 +31,25 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, clasificar, consenso, sentido
+from . import buzon, clasificar, consenso, notas, red, sentido
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
-VERSION = 2
+VERSION = 4
 MARCA = 'Apuntes digitales | EDI Psicología UBA'
 CABECERAS_NUESTRAS = ('Apuntes digitales | EDI Psicología UBA', 'Apuntes digitales · EDI Psicología UBA',
                       'Versión en texto hecha a partir del escaneo')
 MINIMO = 15                                             # menos palabras que estas: se mira si la página tiene letras sin leer
 OCR_MAX_SEG = float(os.environ.get('OCR_MAX_SEG', '5400'))   # tope de OCR por archivo
 CONS_MAX_SEG = float(os.environ.get('CONS_MAX_SEG', '14000'))
-PAQUETE_MB = 12                                         # texto sin comprimir por paquete
+PESO_RED = float(os.environ.get('PESO_RED', '1.6'))      # cuánto vale el voto de la red neuronal al lado del de Tesseract
+PAQUETE_MB = float(os.environ.get('PAQUETE_MB', '22'))    # texto sin comprimir por paquete
 FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
 LET = "A-Za-zÁÉÍÓÚÜÑáéíóúüñÀÂÃÇÈÊËÌÎÏÒÔÕÖÙÛŸŒÆÄàâãçèêëìîïòôõöùûÿœæäßåøºª"
 PALABRA = re.compile(rf"[{LET}]+(?:[’'\-][{LET}]+)*")
 MEZCLA = re.compile(rf"(?=\S*[{LET}])(?=\S*\d)\S+")
-SIGNO = re.compile(r"[^\w\s.,;:¿?¡!()«»\"'“”‘’\-–—/%°\[\]·…*+=<>&@#$€{}|•▪■●○►✓→←↑↓≤≥±×÷≠≈∑√∞αβγδεθλμπρσφχψωΔΣΩ′″^_~`\\§©®™ªº½¼¾¹²³]")
+SIGNO = re.compile(r"[^\w\s.,;:¿?¡!()«»\"'“”‘’\-–—/%°\[\]·…*+=<>&@#$€{}|•▪■●○►✓→←↑↓≤≥±×÷≠≈∑√∞αβγδεθλμπρσφχψωΔΣΩ′″^_~`\\§©®™ªº½¼¾⁰¹²³⁴-⁹\ue000-\ue00a]")
 RAROS = re.compile(r"[|~\\^{}_`©®¢£¥¬¦§]")
 
 
@@ -64,7 +65,7 @@ class Palabras:
       ou où ce ne je il on se sa ma ta du au un mes tes ces nous mal luz fin par sol mar ley voz pie paz red rol ojo
       oír van dan ven doy soy voy hoy ayer san tres seis diez cien mil año día río tía tío vía oro uso eje arte uba
       cap pág art vol núm fig ref ed ej cf pp vs etc dr dra lic sr sra ud uds op cit ib íd'''.split())
-    SOSPECHOSAS = set('''corno tos tas cle dcl clc cl dc cn quc sc cs fa io ei dei ai ia ias ios eon ele dcs qne lcs clel
+    SOSPECHOSAS = set('''ja corno tos tas cle dcl clc cl dc cn quc sc cs fa io ei dei ai ia ias ios eon ele dcs qne lcs clel
       aí ele ei dcl dol cou con- ele éf esla eslo eslos eslas eslá cosa- tina tino pata pero- cada- lns ln lu lodo loda lodos
       lodas hace- sino- mis- scr sér ser- cstá csta cste csto eslán bien- cl- ol ole ele- olro olra olros olras enlre
       enlonces lanlo cuanlo mienlras deslino eualquier euando eomo eon eada easo'''.split()) - {'pero-'}
@@ -167,6 +168,25 @@ def _dict(p):
     return [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
 
 
+def _spans(sp):
+    """Texto de un renglón digital. Las cifras voladas (llamadas de nota, potencias) quedan marcadas para no confundirse con
+    la palabra a la que van pegadas."""
+    if not any(s['flags'] & 1 for s in sp):
+        return ''.join(s['text'] for s in sp)
+    c = collections.Counter()
+    for s in sp:
+        if not s['flags'] & 1:
+            c[round(s['size'], 1)] += len(s['text'].strip())
+    cuerpo = c.most_common(1)[0][0] if c else 0
+    out = []
+    for s in sp:
+        t = s['text']
+        if s['flags'] & 1 and s['size'] < .93 * cuerpo and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
+            t = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), t)
+        out.append(t)
+    return ''.join(out)
+
+
 def bloques(p, nuestra, unir=True):
     """Bloques de la página, cada uno con sus renglones: [{'t', 'x0', 'y0', 'x1', 'y1', 'c' (cuerpo), 'n' (negrita)}].
     En nuestros escaneos mejorados se usa solo la capa que pusimos (la última): el original puede traer otra vieja."""
@@ -191,7 +211,7 @@ def bloques(p, nuestra, unir=True):
             if (round(l['dir'][0]), round(l['dir'][1])) != sentido:
                 continue
             sp = [s for s in l['spans'] if solo(s) and s['text']]
-            t = _limpio(''.join(s['text'] for s in sp))
+            t = _limpio(_spans(sp) if not nuestra else ''.join(s['text'] for s in sp))
             if not t or t.startswith(CABECERAS_NUESTRAS):
                 continue
             n = sum(len(s['text']) for s in sp) or 1
@@ -211,7 +231,11 @@ def bloques(p, nuestra, unir=True):
                 a = ren[-1]
                 sol = min(a['y1'], r['y1']) - max(a['y0'], r['y0'])
                 if sol > .6 * min(a['y1'] - a['y0'], r['y1'] - r['y0']) and r['x0'] >= a['x1'] - 2:
-                    a['t'] += ' ' + t
+                    if re.fullmatch(r'\d{1,3}', t) and r['c'] < .8 * a['c'] and r['y1'] < a['y1'] - .12 * (a['y1'] - a['y0']) and r['x0'] < a['x1'] + .25 * a['c'] and re.search(r'[^\W\d]\W*$', a['t']):
+                        a['t'] += notas.propio(t)            # la llamada de nota quedó como un renglón aparte
+                        a['x1'] = r['x1']
+                        continue
+                    a['t'] += ('' if notas.VOLADA.match(t) else ' ') + t
                     a['x1'], a['y0'], a['y1'] = r['x1'], min(a['y0'], r['y0']), max(a['y1'], r['y1'])
                     continue
             ren.append(r)
@@ -306,6 +330,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
     if giro:
         vieja = []
     ruta = os.path.join(tmp, f'c{num}.pgm')
+    marcas, tam = [], {}
 
     def imagen(dpi):
         lado = ancho * alto * (dpi / 72) ** 2
@@ -314,12 +339,22 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         with CANDADO:
             pix = p.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
             g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
-        cv2.imwrite(ruta, np.rot90(g, giro) if giro else g)
+        g = np.rot90(g, giro).copy() if giro else g
+        for m in marcas:                                         # las llamadas de nota, tapadas: ya están leídas
+            x0, y0, x1, y1 = (v * dpi / 72 for v in m['caja'])
+            notas.borrar(g, (x0, x1, y0, y1), max(1, dpi // 150))
+        cv2.imwrite(ruta, g)
         return dpi
 
     def lectura(n):
         m, dpi, ex = consenso.LECTURAS[n]
         return consenso.leer(ruta, m, imagen(dpi), ex, idioma)
+
+    def lectura_red():
+        dpi, ms = imagen(300), []
+        ws = red.leer(cv2.imread(ruta, 0), dpi / 72, ms, tam)
+        marcas.extend(ms)
+        return ws
     try:
         a = lectura(0)
         if buenas(a) < 12:                                       # ¿estará de costado o al revés?
@@ -336,30 +371,48 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
                         a, vieja = b, []
                     else:
                         giro = antes
-        ls = [a]
-        if len(vieja) > .6 * len(a) and buenas(vieja) > .55 * buenas(a):   # la capa vieja también vota, si está en su lugar
+        ls, pesos, con_red, con_vieja = [a], [1.0], False, False
+        if red.hay():                                            # la red neuronal: se equivoca en otras cosas que Tesseract
+            r = lectura_red()
+            if r:
+                if marcas:                                       # Tesseract lee de nuevo, con las llamadas tapadas
+                    ls = [lectura(0)]
+                    a = ls[0]
+                    vieja = notas.limpiar(vieja, marcas)
+                ls.append(r)
+                pesos.append(PESO_RED)
+                con_red = True
+        if a and len(vieja) > .6 * len(a) and buenas(vieja) > .55 * buenas(a):   # la capa vieja también vota, si está en su lugar
             vieja, desvio = consenso.registrar(vieja, a)
             if desvio is not None and desvio < 3.5:
                 for w in vieja:
                     w[5] = 85.0 if V.existe(consenso.nucleo(w[4])) == 1 else 55.0
                 ls.append(vieja)
+                pesos.append(.9 if con_red else 1.0)
+                con_vieja = True
         falta = [1, 2]
         if len(ls) < 2:
             ls.append(lectura(falta.pop(0)))
+            pesos.append(1.0)
         while True:
-            rs, dud, n, arr, pide = consenso.votar(ls, P, None, X)
+            rs, dud, n, arr, pide, dist = consenso.votar(ls, P, pesos, X, 1 if con_red else None, 3 if con_vieja else 2)
             if not falta:
                 break
             raras = sum(1 for r in rs for w in PALABRA.findall(r['t']) if len(w) > 3 and w.islower() and not (X.existe(w) if X else P.conocida(w)))
-            if not dud and not pide and raras <= max(1, .012 * n):
+            if not dud and (con_red and pide < 2 or not pide and raras <= max(1, .012 * n)):
                 break
             ls.append(lectura(falta.pop(0)))
+            pesos.append(.8 if con_red else 1.0)
     finally:
         if os.path.exists(ruta):
             os.remove(ruta)
     rs = [r for r in rs if not NUESTRO.search(r['t'])]
     if not rs:
         return None
+    for r in rs:
+        if r['id'] in tam:                                       # el tamaño de la letra, medido por la red
+            r['tam'] = r['c'] = tam[r['id']]
+    n_notas = notas.poner(rs, marcas, lambda r, x: consenso._altura(r['eje'], x)) if marcas else 0
     bs = consenso.en_bloques(rs)
     orde = False
     nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
@@ -367,7 +420,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
-    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde)
+    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas)
 
 
 def ocr(im_png, tmp, idioma='spa', psm='3'):
@@ -416,7 +469,7 @@ def tinta(p):
 
 
 # ---------------------------------------------------------------- de renglones a párrafos
-FIN = re.compile(r'[.:;?!…»”"\')\]]\s*(?:\d{1,3})?$')
+FIN = re.compile(rf'[.:;?!…»”"\')\]]\s*(?:\d{{1,3}}|[{notas.CIFRA}]{{1,3}})?[.,;]?$')
 NUM = re.compile(r'^[\s\-–—•·.|]*(\d{1,4})[\s\-–—•·.|]*$')
 
 
@@ -480,8 +533,8 @@ def parrafos(bs, cuerpo=None):
         ancho = max(1, der - izq)
         act = None
         for i, r in enumerate(b):
-            nuevo = act is None
-            if act is not None:
+            nuevo = act is None or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
+            if act is not None and not nuevo:
                 a = b[i - 1]
                 alto = max(1, a['y1'] - a['y0'])
                 corto = a['x1'] < der - .18 * ancho                      # el renglón de antes no llega al margen
@@ -490,10 +543,13 @@ def parrafos(bs, cuerpo=None):
                     nuevo = True
                 elif abs(r['c'] - a['c']) > .22 * max(r['c'], a['c']) and cuerpo:
                     nuevo = True
+                elif r.get('tam') and act['ren'] >= 2 and act['chico'] is not None and FIN.search(a['t']) and all(x['c'] < .86 * act['c'] / act['l'] for x in b[i:i + 2]):
+                    nuevo = True                                         # la letra se achica: empiezan las notas
                 elif re.match(r'^(?:[•▪■●○►✓\-–—]\s|\d{1,2}[.)]\s|[a-z][.)]\s)', r['t']) and (corto or FIN.search(a['t'])):
                     nuevo = True
             if nuevo:
-                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'])
+                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'),
+                           mar=isinstance(r.get('b'), tuple) and r['b'][1:2] == (red.MARGEN,))
                 out.append(act)
             else:
                 act['t'] = _unir(act['t'], r['t'], cortes)
@@ -508,9 +564,10 @@ def parrafos(bs, cuerpo=None):
         q['c'] /= max(1, q['l'])
         if fin:
             a = fin[-1]
-            sigue = re.match(rf'^[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t'])
+            sigue = re.match(rf'^[{notas.CIFRA}]{{0,3}}\s*[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t'])
             guion = re.search(rf'[{LET}]-$', a['t']) and re.match(r'^[a-záéíóúüñ]', q['t'])
-            if (sigue or guion) and a['ren'] >= 1 and abs(a['c'] - q['c']) < .25 * max(a['c'], q['c']):
+            tope = .25 if a['chico'] is None or q['chico'] is None else .12 if min(a['ren'], q['ren']) > 1 else .17
+            if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
                 a['t'] = _unir(a['t'], q['t'], cortes)
                 a['ren'] += q['ren']
                 a['n'] = a['n'] and q['n']
@@ -528,13 +585,22 @@ def parrafos(bs, cuerpo=None):
     return fin, cortes
 
 
+SUFIJOS = set('ción ciones sión siones dad dades miento mientos mente nes res les dos das do da ble bles rio ria rios rias tivo tiva tivos tivas'.split())
+
+
 def _unir(a, b, cortes):
+    if notas.VOLADA.match(b):                                # la llamada que quedó al principio del renglón de abajo
+        return a + b
+    m = re.search(rf'([{LET}]+)-$', a)
+    n = re.match(rf"^[.,·'’‘`´:;_~-]([a-záéíóúüñ]+)", b)
+    if m and n and palabras().conocida(m.group(1) + n.group(1)):   # una manchita antes de la otra mitad de la palabra
+        b = b[1:]
     m = re.search(rf'([{LET}]+)-$', a)
     n = re.match(rf'^([{LET}]+)', b)
     if m and n and n.group(1)[:1].islower():
         x, y = m.group(1), n.group(1)
         P = palabras()
-        if P.conocida(x + y):
+        if P.conocida(x + y) or (x + y).lower() in lexico().v or y in SUFIJOS:
             cortes[0] += 1
             return a[:-1] + b
         if P.conocida(x) and P.conocida(y) and len(x) > 2 and len(y) > 2:
@@ -715,10 +781,10 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
             def vale(bs):
                 w = PALABRA.findall(' '.join(x['t'] for b in bs for x in b))
                 return sum(1 for z in w if len(z) > 2 and (P.conocida(z) or z in lexico().v)) - 2 * _raras(w) - 4 * desorden(bs) + orden_puntos(bs)
-            if not leer and vale(r['bs']) < vale(q['bs']) - 2:
-                q.update(dud=r['dud'], lec=r['lecturas'], queda=1)
+            if not leer and vale(r['bs']) < vale(q['bs']) - (max(8, .04 * len(ws)) if r['red'] else 2):
+                q.update(dud=r['dud'], dis=r['dist'], red=r['red'], lec=r['lecturas'], queda=1)
                 return True
-        q.update(bs=r['bs'], k='c', dud=r['dud'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
+        q.update(bs=r['bs'], k='c', dud=r['dud'], dis=r['dist'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
                  n=sum(len(PALABRA.findall(x['t'])) for b in r['bs'] for x in b))
         return True
     if cons and con_ocr and cola:
@@ -752,6 +818,14 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
 LO = re.compile(r'\b((?:de|a|en|por|con|que|y|es|todo|sobre|entre|para|no|si|se|como|del) )To (?!be\b|the\b|a\b|an\b|have\b|do\b|make\b)([a-záéíóúñ]{3,})')
 
 
+# «libro 111», «tomo 11»: números romanos leídos como unos
+ROMANO = re.compile(r'\b([Ll]ibro|[Tt]omo|[Cc]apítulo|[Cc]ap\.|[Ss]iglo|[Pp]arte|[Vv]olumen|[Vv]ol\.|[Aa]cto|[Tt]ítulo|[Ss]ección|[Gg]rado|Congreso|Juan Pablo|Napoleón|Guerra) (111|11)\b(?![.,]?\d)')
+
+
+def _romano(m):
+    return m.group() if m.group(2) == '11' and not re.match(r'(?:[Ss]iglo|[Tt]omo|Juan Pablo|Napoleón)', m.group(1)) else m.group(1) + ' ' + 'I' * len(m.group(2))
+
+
 def armar(pags, castellano=True):
     """Texto de cada página, ya limpio, y los datos de cortes y encabezados."""
     rep = encabezados([(q['bs'], q['alto']) for q in pags]) if len(pags) >= 4 else []
@@ -781,21 +855,41 @@ def armar(pags, castellano=True):
         cortes[0] += co[0]
         cortes[1] += co[1]
         if q['k'] == 'c' and castellano:                     # las palabras que el guion partía ya están enteras: último repaso
-            X = lexico()
+            X, cast = lexico(), True
             for x in ps:
+                cast = sentido.en_castellano(x['t'].split(), cast)
+                if not cast:
+                    continue
                 v = [X.ficha(t, True) if len(t) > 3 else (t, False) for t in x['t'].split(' ')]
                 q['arr'] = q.get('arr', 0) + sum(1 for _, b in v if b)
-                x['t'] = LO.sub(r'\1lo \2', ' '.join(a for a, _ in v))
-        if ant and ps:                                       # la palabra cortada entre dos páginas queda en la primera
-            m = re.search(rf'([{LET}]+)-$', ant[-1]['t'])
-            n = re.match(rf'^([{LET}]+)([.,;:]?)\s*', ps[0]['t'])
+                x['t'] = ROMANO.sub(_romano, LO.sub(r'\1lo \2', ' '.join(a for a, _ in v)))
+        pie = next((k for k, x in enumerate(ps) if k and notas.ABRE.match(x['t'])), len(ps))
+        for k, x in enumerate(ps):
+            x['pie'] = k >= pie                              # las notas al pie no cortan la oración que sigue en la otra hoja
+        if 1 < pie < len(ps) and ps[pie - 1]['chico'] and ps[pie - 1]['c'] < .9 * max(x['c'] for x in ps[:pie - 1]) and re.match(r'^[a-záéíóúüñ(]', ps[pie - 1]['t']):
+            ps[pie - 1]['pie'] = True                        # el final de una nota que viene de la hoja anterior
+            u, v = next((x for x in reversed(ant or []) if x['pie']), None), ps[pie - 1]
+            m, n = re.search(rf'([{LET}]+)-$', u['t']) if u else None, re.match(rf'^([{LET}]+)([)\]»”"’]*[.,;:]?)\s*', v['t'])
+            if m and n and palabras().conocida(m.group(1) + n.group(1)):
+                u['t'], v['t'] = u['t'][:-1] + n.group(1) + n.group(2), v['t'][n.end():]
+        q['repuestas'] = notas.completar(ps)
+        u, v = next((x for x in reversed(ant or []) if not x['mar'] and not x['pie']), None), next((x for x in ps if not x['mar']), None)
+        if u and v:                                          # la palabra cortada entre dos páginas queda en la primera
+            m = re.search(rf'([{LET}]+)-$', u['t'])
+            n = re.match(rf'^([{LET}]+)([)\]»”"’]*[.,;:]?)\s*', v['t'])
             if m and n and n.group(1)[:1].islower() and palabras().conocida(m.group(1) + n.group(1)):
-                ant[-1]['t'] = ant[-1]['t'][:-1] + n.group(1) + n.group(2)
-                ps[0]['t'] = ps[0]['t'][n.end():]
+                u['t'] = u['t'][:-1] + n.group(1) + n.group(2)
+                v['t'] = v['t'][n.end():]
                 ps = [x for x in ps if x['t']]
         sal.append(ps)
         if ps:
             ant = ps
+    for abre in (False, True):                               # las llamadas van de a una: se corrige la que rompe la serie
+        ls = [(q, m) for ps in sal for q in ps for m in re.finditer(f'[{notas.CIFRA}]{{1,3}}', q['t']) if bool(m.start() == 0 and notas.ABRE.match(q['t'])) == abre]
+        ns = [notas.numero(m.group()) for _, m in ls]
+        for (q, m), a, b in reversed(list(zip(ls, ns, notas.corregir(ns)))):
+            if a != b:
+                q['t'] = q['t'][:m.start()] + notas.propio(b) + q['t'][m.end():]
     return sal, impresos(nums), cortes, len(rep)
 
 
@@ -927,7 +1021,8 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     if not pags:
         raise ValueError('sin páginas')
     ps, imp, cortes, rep = armar(pags, idioma == 'spa')
-    textos = ['\n\n'.join(_md(q) for q in x) for x in ps]
+    volados = sum(len(re.findall(f'[{notas.CIFRA}]+', q['t'])) for x in ps for q in x)
+    textos = [notas.visible('\n\n'.join(_md(q) for q in x)) for x in ps]
     med = [medir(' '.join(q['t'] for q in x)) for x in ps]
     tipos = ''.join(q['k'] for q in pags)
     c = collections.Counter(tipos)
@@ -940,11 +1035,12 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     datos = dict(paginas=len(pags), tipos=tipos, w=[m[0] for m in med], r={i: dict(m[1]) for i, m in enumerate(med) if m[1]},
                  m={i: m[2][:60] for i, m in enumerate(med) if m[2]}, s=[m[3] for m in med], cortes=cortes,
                  mayus=sum(mayusculas(q['t']) for x in ps for q in x), idioma=idioma_de(' '.join(textos)), clase=clase,
-                 de_donde=dd, repetidos=rep, **inf)
+                 de_donde=dd, repetidos=rep, notas=volados, **inf)
     datos['imp'] = sum(sentido.sin_sentido(q['t'])[0] for x in ps for q in x)
     datos['flu'] = [sentido.fluidez(' ¶ '.join(q['t'] for q in x)) for x in ps]
     if cons:
-        datos.update(cons=1, dud=[q.get('dud', 0) for q in pags], arr=sum(q.get('arr', 0) for q in pags),
+        datos.update(cons=2 if red.hay() else 1, dud=[q.get('dud', 0) for q in pags], dis=[q.get('dis', 0) for q in pags],
+                     red=sum(1 for q in pags if q.get('red')), arr=sum(q.get('arr', 0) for q in pags),
                      orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),
                      lec=dict(collections.Counter(q.get('lec', 0) for q in pags if q['k'] == 'c')), solas=sum(1 for q in pags if q.get('sola')),
                      quedan=sum(1 for q in pags if q.get('queda')))
@@ -998,7 +1094,7 @@ class Paquete:
         if md:
             self.md.append((id_, md))
             self.bytes += len(md.encode())
-        if self.bytes > PAQUETE_MB << 20:
+        if self.bytes > PAQUETE_MB * 2 ** 20:
             self.cerrar()
 
     def cerrar(self):
@@ -1012,6 +1108,7 @@ class Paquete:
                 with zipfile.ZipFile(z, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as f:
                     for id_, md in self.md:
                         f.writestr(id_ + '.md', md)
+                    f.writestr('datos.jsonl', ''.join(json.dumps(x, ensure_ascii=False, separators=(',', ':')) + '\n' for x in self.filas))
                 buzon.subir_base(nombre + '.zip', z, 'application/zip')
             j = os.path.join(tmp, nombre + '.jsonl.gz')
             with gzip.open(j, 'wt', encoding='utf-8') as f:

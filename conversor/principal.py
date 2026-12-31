@@ -30,8 +30,11 @@ MODO «md» (31/12/2026): arma la base de textos en .md (base_md.py) a partir de
 archivo: los .md y sus datos van en paquetes a una carpeta privada del Drive del EDI.
 
 MODO «consenso» (31/12/2026): segunda lectura para esa misma base, solo de los textos de «segunda.json.gz» (los que tienen
-páginas escaneadas y los digitales que guardan mal su texto). Cada página se lee varias veces y se vota palabra por palabra
-(consenso.py). Tampoco cambia ningún archivo.
+páginas escaneadas y los digitales que guardan mal su texto). Cada página la leen Tesseract y una red neuronal (red.py), y se
+vota palabra por palabra (consenso.py). Tampoco cambia ningún archivo.
+
+MODO «fichas» (31/12/2026): una página de cada texto de «fichas.json.gz», con la imagen y sus renglones, para revisar a ojo si
+el .md está bien (fichas.py). Van a la misma carpeta privada.
 """
 import concurrent.futures as cf
 import hashlib
@@ -311,6 +314,12 @@ def base(limite):
         hay = {x['id']: x for x in lista}
         lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=n, idioma=l) for i, (n, l) in seg.items()]
         peso = lambda x: x['pags'] + 1.0                      # el reparto sale solo de la lista: igual en todas las máquinas
+    if MODO == 'fichas':                                      # una página de cada texto de la lista, para revisar a ojo
+        from . import fichas
+        hay, lista = {x['id']: x for x in lista}, []
+        for i, (n, como) in fichas.lista().items():
+            lista.append(dict(hay.get(i, dict(id=i, falta=1, mb=1.0)), pag=n, como=como))
+        peso = lambda x: 1.0 + min(20, x['mb'] / 10)
     # reparto por peso: a cada máquina le toca más o menos el mismo trabajo
     carga, mia = [0.0] * PARTES, []
     for x in sorted(lista, key=lambda x: (-peso(x), x['id'])):
@@ -322,6 +331,8 @@ def base(limite):
     if LIMITE:
         mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
     print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
+    if MODO == 'fichas':
+        return fichas.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)
     base_md.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)
 
 
@@ -363,7 +374,7 @@ def main():
         return
     if MODO == 'control':
         return controlar(limite)
-    if MODO in ('md', 'consenso'):
+    if MODO in ('md', 'consenso', 'fichas'):
         return base(limite)
     lista = buzon.pendientes('escaneo', CLAVES) if MODO in ('escaneo', 'limpiar') else buzon.pendientes(MODO)
     if MODO == 'limpiar':

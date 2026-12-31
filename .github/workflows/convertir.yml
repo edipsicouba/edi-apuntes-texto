@@ -13,9 +13,9 @@ on:
         description: 'Prueba: como mucho esta cantidad de archivos por máquina (0 = todos)'
         default: '0'
       modo:
-        description: 'normal = pendientes; rehacer = volver a convertir con el programa corregido; escaneo = escaneo mejorado (programa 3); control = revisar los textos publicados (no cambia nada); limpiar = sacar el aviso del principio; md = base de textos en .md; consenso = segunda lectura de los escaneos para esa base (ninguno de los dos cambia los apuntes)'
+        description: 'normal = pendientes; rehacer = volver a convertir con el programa corregido; escaneo = escaneo mejorado (programa 3); control = revisar los textos publicados (no cambia nada); limpiar = sacar el aviso del principio; md = base de textos en .md; consenso = segunda lectura de los escaneos para esa base; fichas = una página de cada texto para revisar a ojo (ninguno de los tres cambia los apuntes)'
         type: choice
-        options: [normal, rehacer, escaneo, control, limpiar, md, consenso]
+        options: [normal, rehacer, escaneo, control, limpiar, md, consenso, fichas]
         default: normal
       claves:
         description: 'Para escaneo, control y md: cátedras separadas por coma (por ejemplo PS-798,PS-719), o TODAS'
@@ -40,8 +40,10 @@ jobs:
     timeout-minutes: 345
     strategy:
       fail-fast: false
+      max-parallel: 20
       matrix:
-        parte: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.grande) && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]' || '[0,1,2,3]') }}
+        # la segunda lectura se reparte en 60 partes, que van entrando de a 20: cada una entra cómoda en las seis horas que da GitHub
+        parte: ${{ fromJSON((github.event_name == 'workflow_dispatch' && inputs.grande) && (inputs.modo == 'consenso' && '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,41,42,43,44,45,46,47,48,49,50,51,52,53,54,55,56,57,58,59]' || '[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]') || '[0,1,2,3]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -49,17 +51,20 @@ jobs:
           python-version: '3.12'
           cache: pip
       - name: Instalar OCR y LibreOffice
-        timeout-minutes: 12          # el 30/12 una descarga quedó colgada y frenó todo
+        timeout-minutes: 30          # el 30 y el 31/12 el servidor de Ubuntu dejó descargas colgadas: cada paso se corta y se repite
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-fra tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation hunspell-es hunspell-en-us hunspell-fr > /dev/null
+          printf 'Acquire::Retries "3";\nAcquire::http::Timeout "25";\nAcquire::https::Timeout "25";\nDPkg::Lock::Timeout "60";\n' | sudo tee /etc/apt/apt.conf.d/99edi > /dev/null
+          pone() { for n in 1 2 3 4; do sudo timeout -k 10 400 apt-get "$@" > /dev/null && return 0; echo "apt-get $1: reintento $n"; sudo dpkg --configure -a > /dev/null || true; sleep 10; done; return 1; }
+          pone update -qq
+          pone install -y -qq --no-install-recommends tesseract-ocr tesseract-ocr-spa tesseract-ocr-fra tesseract-ocr-osd libreoffice-writer-nogui fonts-liberation hunspell-es hunspell-en-us hunspell-fr
           pip install -q -r requirements.txt
-          if [ "$MODO" = "md" ] || [ "$MODO" = "consenso" ]; then
-            sudo apt-get install -y -qq --no-install-recommends pandoc libreoffice-impress-nogui libreoffice-calc-nogui > /dev/null
+          if [ "$MODO" = "md" ] || [ "$MODO" = "consenso" ] || [ "$MODO" = "fichas" ]; then
+            pone install -y -qq --no-install-recommends pandoc libreoffice-impress-nogui libreoffice-calc-nogui
             pip install -q wordfreq openpyxl
           fi
-          if [ "$MODO" = "consenso" ]; then      # el modelo más preciso de Tesseract, al lado del rápido
-            sudo apt-get install -y -qq --no-install-recommends tesseract-ocr-eng tesseract-ocr-por tesseract-ocr-ita > /dev/null
+          if [ "$MODO" = "consenso" ] || [ "$MODO" = "fichas" ]; then      # el modelo más preciso de Tesseract, al lado del rápido, y lo que corre la red neuronal
+            pone install -y -qq --no-install-recommends tesseract-ocr-eng tesseract-ocr-por tesseract-ocr-ita
+            pip install -q openvino && pip uninstall -q -y openvino-telemetry
             D="$HOME/tessdata_edi"; mkdir -p "$D"; S=$(dirname "$(find /usr/share/tesseract-ocr -name spa.traineddata | head -1)")
             cp -r "$S"/*.traineddata "$S"/configs "$S"/tessconfigs "$D"/
             for l in spa eng fra por ita; do
@@ -71,12 +76,31 @@ jobs:
           fi
         env:
           MODO: ${{ inputs.modo }}
+      - name: Guardado de los modelos de la red neuronal
+        if: inputs.modo == 'consenso' || inputs.modo == 'fichas'
+        id: modelos
+        uses: actions/cache@v4
+        with:
+          path: ~/modelos_edi
+          key: ppocrv6-mediano-1
+      - name: Bajar los modelos de la red neuronal
+        if: inputs.modo == 'consenso' || inputs.modo == 'fichas'
+        run: |                       # PP-OCRv6 (PaddleOCR, licencia Apache 2.0) pasado a ONNX; se controla que sea el archivo probado
+          D="$HOME/modelos_edi"; mkdir -p "$D"; R=PT-Perkasa-Pilar-Utama/ppu-paddle-ocr-models/main
+          printf '%s\n' "9c09abf0957f7968c7586464b7397b84ad2387a0497a351af40e9acc71b673ba  $D/v6m.onnx" "d73e0058b7a8086bbd57f3d10b8bcd4ff95363f67e06e2762b5e814fe9c9410e  $D/v6s_det.onnx" "41557512862dfe31970cf22407742b629725461dd84c0d8771bde9c87c2202c8  $D/v6_dicc.txt" > /tmp/sumas
+          if ! sha256sum -c --quiet /tmp/sumas; then
+            curl -fsSL --retry 5 -o "$D/v6m.onnx" "https://media.githubusercontent.com/media/$R/recognition/PP-OCRv6_medium_rec.onnx"
+            curl -fsSL --retry 5 -o "$D/v6s_det.onnx" "https://media.githubusercontent.com/media/$R/detection/PP-OCRv6_small_det.onnx"
+            curl -fsSL --retry 5 -o "$D/v6_dicc.txt" "https://raw.githubusercontent.com/$R/recognition/ppocrv6_dict.txt"
+            sha256sum -c /tmp/sumas
+          fi
+          echo "MODELOS_EDI=$D" >> "$GITHUB_ENV"
       - name: Convertir
         env:
           EDI_URL: ${{ secrets.EDI_URL }}
           EDI_CLAVE: ${{ secrets.EDI_CLAVE }}
           PARTE: ${{ matrix.parte }}
-          PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && '20' || '4' }}
+          PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && (inputs.modo == 'consenso' && '60' || '20') || '4' }}
           MINUTOS: '290'
           LIMITE: ${{ inputs.limite || '0' }}
           MODO: ${{ inputs.modo || 'escaneo' }}

@@ -31,7 +31,7 @@ permissions:
   contents: write                # solo para el latido mensual (GitHub apaga lo programado sin actividad)
 
 concurrency:
-  group: convertir
+  group: convertir${{ inputs.modo == 'fichas' && '-fichas' || '' }}      # las fichas no cambian nada: pueden ir a la vez que lo demás
   cancel-in-progress: false
 
 jobs:

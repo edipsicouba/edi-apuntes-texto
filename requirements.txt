@@ -1,4 +1,4 @@
-pymupdf==2.2.*
+pymupdf==2.3.*
 numpy
 opencv-python-headless
 scikit-image

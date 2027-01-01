@@ -135,8 +135,8 @@ def nota(id_, detalle):
         print(f'  nota sin anotar: {id_} ({type(e).__name__})', flush=True)
 
 
-def bajar_original(id_, rev, destino):
-    """Baja la versión escaneada guardada para siempre en el historial del archivo, de a pedazos."""
+def bajar_original(id_, rev, destino, empieza=b'%PDF-'):
+    """Baja la versión escaneada guardada para siempre en el historial del archivo, de a pedazos. Con «head», la de ahora."""
     desde, total = 0, None
     with open(destino, 'wb') as f:
         while total is None or desde < total:
@@ -148,7 +148,7 @@ def bajar_original(id_, rev, destino):
             desde += len(datos)
             total = int(j.get('total') or desde)
     with open(destino, 'rb') as f:
-        return f.read(5) == b'%PDF-' and os.path.getsize(destino) == total
+        return (empieza is None or f.read(5) == empieza) and os.path.getsize(destino) == total > 0
 
 
 def _md5(ruta):
@@ -300,6 +300,14 @@ def bajar_publico(id_, destino, tope=1 << 30, mb=0):
                     via = 'buzón'
                     return True
                 entra, motivo = False, motivo + ' y no entra por el buzón'
+            except (requests.RequestException, ValueError, RuntimeError) as e:
+                motivo = f'buzón: {type(e).__name__} {str(e)[:60]}'
+        else:                                                    # más de 25 MB: el buzón lo entrega de a pedazos
+            try:
+                if bajar_original(id_, 'head', destino, None):
+                    via = 'buzón, de a pedazos'
+                    return True
+                motivo += ' y el buzón no lo entregó entero'
             except (requests.RequestException, ValueError, RuntimeError) as e:
                 motivo = f'buzón: {type(e).__name__} {str(e)[:60]}'
         time.sleep(random.uniform(15, 30) * (k + 1))

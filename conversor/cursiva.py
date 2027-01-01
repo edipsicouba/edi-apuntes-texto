@@ -99,22 +99,22 @@ def decidir(med, renglones, k=6.0, piso=-.08):
 
 # ---------------------------------------------------------------- en el texto
 def de_tramos(sp):
-    """Renglón digital: [(palabra, ¿cursiva?)] según la letra de cada tramo."""
+    """Renglón digital: [(palabra, ¿cursiva?, ())] según la letra de cada tramo."""
     if not any(es_cursiva(s) for s in sp):
-        return [(w, False) for w in ''.join(s['text'] for s in sp).split()]
+        return [(w, False, ()) for w in ''.join(s['text'] for s in sp).split()]
     out, w, n = [], '', 0
     for s in sp:
         c = es_cursiva(s)
         for x in s['text']:
             if x.isspace():
                 if w:
-                    out.append((w, n > len(w) / 2))
+                    out.append((w, n > len(w) / 2, ()))
                 w, n = '', 0
             else:
                 w += x
                 n += c
     if w:
-        out.append((w, n > len(w) / 2))
+        out.append((w, n > len(w) / 2, ()))
     return out
 
 
@@ -164,41 +164,62 @@ def en_hoja(rs, tess, hoja, altura):
                 si[a] = False
     for (i, j), c in zip(lug, si):
         q = rs[i]['l'][j]
-        rs[i]['l'][j] = (q[0], q[1], q[2], q[3] if len(q) > 3 else False, c)
+        rs[i]['l'][j] = (q[0], q[1], q[2], q[3] if len(q) > 3 else False, c, *q[5:])
 
 
 def de_renglon(r):
+    """[(palabra, ¿cursiva?, (número de palabra en duda,) o ())] de un renglón."""
     if r.get('l'):
-        return [(p, bool(q[4]) if len(q) > 4 else False) for q in r['l'] for p in q[2].split()]
+        return [(p, bool(q[4]) if len(q) > 4 else False, tuple(q[5:6]) if n == 0 else ()) for q in r['l'] for n, p in enumerate(q[2].split())]
     return list(r.get('it') or ())
 
 
 BORDE = re.compile(r'^([^\w]*)(.*?)([^\w]*)$', re.S)
 
 
+def _enteras(it):
+    """Las palabras de los renglones, con las cortadas por el guion ya unidas: [(letras, ¿cursiva?, dudas)]."""
+    src = []
+    for w, c, d in it:
+        if src and re.search(r'\w[-¬]$', src[-1][0]) and w[:1].islower():
+            src[-1] = (src[-1][0][:-1] + w, src[-1][1] or c, src[-1][2] + d)
+        else:
+            src.append((w, c, d))
+    return [(n, c, d) for n, c, d in ((nuc(w), c, d) for w, c, d in src) if n]
+
+
+def _lugar(ws, src):
+    """A qué palabra de los renglones corresponde cada palabra del párrafo terminado: {lugar en el párrafo: lugar en src}."""
+    idx = [i for i, w in enumerate(ws) if nuc(w)]
+    u, v = [nuc(ws[i]) for i in idx], [x[0] for x in src]
+    if u == v:
+        return dict(zip(idx, range(len(src))))
+    de = {}
+    for op, a0, a1, b0, b1 in difflib.SequenceMatcher(None, u, v, autojunk=False).get_opcodes():
+        for n, a in enumerate(range(a0, a1)):
+            if b1 > b0:
+                de[idx[a]] = b0 + n if op == 'equal' else b0 + min(b1 - b0 - 1, n * (b1 - b0) // (a1 - a0))
+    return de
+
+
+def dudas(t, it):
+    """Dónde quedó cada palabra en duda: {número de la duda: lugar de la palabra en el párrafo}."""
+    if not any(d for _, _, d in it):
+        return {}
+    src, out = _enteras(it), {}
+    for i, j in _lugar(t.split(' '), src).items():
+        for d in src[j][2]:
+            out.setdefault(d, i)
+    return out
+
+
 def poner(t, it):
     """El párrafo con sus cursivas entre asteriscos. «it»: las palabras como estaban en los renglones, con su letra; el texto ya
     pasó por arreglos (guiones unidos, tildes), así que se busca a cuál corresponde cada una."""
-    if not any(c for _, c in it):
+    if not any(c for _, c, _ in it):
         return t
-    src = []
-    for w, c in it:                                              # las cortadas por el guion, enteras
-        if src and re.search(r'\w[-¬]$', src[-1][0]) and w[:1].islower():
-            src[-1] = (src[-1][0][:-1] + w, src[-1][1] or c)
-        else:
-            src.append((w, c))
-    src = [(n, c) for n, c in ((nuc(w), c) for w, c in src) if n]
-    ws = t.split(' ')
-    idx = [i for i, w in enumerate(ws) if nuc(w)]
-    u, v = [nuc(ws[i]) for i in idx], [n for n, _ in src]
-    si = {}
-    if u == v:
-        si = {i: c for i, (_, c) in zip(idx, src)}
-    else:
-        for op, a0, a1, b0, b1 in difflib.SequenceMatcher(None, u, v, autojunk=False).get_opcodes():
-            for n, a in enumerate(range(a0, a1)):
-                if b1 > b0:
-                    si[idx[a]] = src[b0 + n][1] if op == 'equal' else src[b0 + min(b1 - b0 - 1, n * (b1 - b0) // (a1 - a0))][1]
+    src, ws = _enteras(it), t.split(' ')
+    si = {i: src[j][1] for i, j in _lugar(ws, src).items()}
     for i, w in enumerate(ws):                                   # rayas y signos sueltos: cursivos si están entre cursivas
         if i not in si:
             si[i] = bool(w) and si.get(i - 1, False) and any(si.get(j, False) for j in range(i + 1, min(len(ws), i + 2)))

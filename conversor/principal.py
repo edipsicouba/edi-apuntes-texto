@@ -312,7 +312,7 @@ def base(limite):
         with gzip.open(os.path.join(os.path.dirname(__file__), 'segunda.json.gz'), 'rt', encoding='utf-8') as f:
             seg = json.load(f)
         hay = {x['id']: x for x in lista}
-        lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=n, idioma=l) for i, (n, l) in seg.items()]
+        lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=v[0], idioma=v[1], grupo=v[2] if len(v) > 2 else 's') for i, v in seg.items()]
         peso = lambda x: x['pags'] + 1.0                      # el reparto sale solo de la lista: igual en todas las máquinas
     if MODO == 'fichas':                                      # una página de cada texto de la lista, para revisar a ojo
         from . import fichas
@@ -322,8 +322,11 @@ def base(limite):
         peso = lambda x: 1.0 + min(20, x['mb'] / 10)
     # reparto por peso: a cada máquina le toca más o menos el mismo trabajo
     carga, mia = [0.0] * PARTES, []
+    # los digitales, que van rápido, en las primeras máquinas: así sus paquetes están primero
+    rapidas = PARTES // 5 if PARTES >= 60 and any(x.get('grupo') == 'd' for x in lista) else 0
     for x in sorted(lista, key=lambda x: (-peso(x), x['id'])):
-        k = min(range(PARTES), key=lambda i: (carga[i], i))
+        cuales = range(PARTES) if not rapidas else range(rapidas) if x.get('grupo') == 'd' else range(rapidas, PARTES)
+        k = min(cuales, key=lambda i: (carga[i], i))
         carga[k] += peso(x)
         if k == PARTE and not x.get('falta'):
             mia.append(x)

@@ -31,11 +31,11 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, clasificar, consenso, cursiva, notas, red, sentido, simbolos
+from . import buzon, clasificar, consenso, cursiva, formulas, notas, red, sentido, simbolos, tercero
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
-VERSION = 5                                             # 5: símbolos y viñetas con su signo, cursivas entre *asteriscos*
+VERSION = 6                                             # 6: más lectores para las palabras en duda; 5: símbolos y viñetas con su signo, cursivas entre *asteriscos*
 MARCA = 'Apuntes digitales | EDI Psicología UBA'
 CABECERAS_NUESTRAS = ('Apuntes digitales | EDI Psicología UBA', 'Apuntes digitales · EDI Psicología UBA',
                       'Versión en texto hecha a partir del escaneo')
@@ -43,6 +43,7 @@ MINIMO = 15                                             # menos palabras que est
 OCR_MAX_SEG = float(os.environ.get('OCR_MAX_SEG', '5400'))   # tope de OCR por archivo
 CONS_MAX_SEG = float(os.environ.get('CONS_MAX_SEG', '14000'))
 PESO_RED = float(os.environ.get('PESO_RED', '1.6'))      # cuánto vale el voto de la red neuronal al lado del de Tesseract
+MAX_PALABRAS = int(os.environ.get('MAX_PALABRAS', '60'))   # palabras sin confirmar por texto que vale la pena mirar una por una
 PAQUETE_MB = float(os.environ.get('PAQUETE_MB', '22'))    # texto sin comprimir por paquete
 FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
@@ -98,6 +99,8 @@ class Palabras:
         return r
 
     def _conocida(self, w, x):
+        if w in ('AE', 'GW', 'SE'):                              # las Obras completas de Freud, como las cita Amorrortu
+            return True
         if x in self.SOSPECHOSAS:
             return False
         if len(x) <= 3:
@@ -157,15 +160,150 @@ def idioma_de(texto):
 
 
 # ---------------------------------------------------------------- de la página a renglones
+SUAVE = re.compile(rf'(?<=[{LET}])¬(?=[a-záéíóúüñ])')        # el guion de corte de un Word viejo, que quedó en medio del renglón
+
+
 def _limpio(t):
-    t = unicodedata.normalize('NFC', simbolos.llanas(t.replace('\u00ad', '-')).replace('\ufb01', 'fi').replace('\ufb02', 'fl')
+    t = unicodedata.normalize('NFC', SUAVE.sub('', simbolos.llanas(t.replace('\u00ad', '-')).replace('\ufb01', 'fi').replace('\ufb02', 'fl')
                               .replace('\ufb00', 'ff').replace('\ufb03', 'ffi').replace('\ufb04', 'ffl')
-                              .replace('\u200b', '').replace('\ufeff', ''))
+                              .replace('\u200b', '').replace('\ufeff', '')))
     return re.sub(r'[ \t\u00a0\u2002-\u200a\u202f\u205f\u3000]+', ' ', t).strip()
 
 
 def _dict(p):
     return [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
+
+
+def _mismo_renglon(bs):
+    """Los editores de fórmulas guardan cada pedazo por su lado y en cualquier orden: los que están uno al lado del otro en la misma
+    línea se juntan, de izquierda a derecha."""
+    v = []
+    for ib, b in enumerate(bs):
+        for l in b['lines']:
+            if l['viva'] and l['dir'][0] > .9:
+                q = l['bbox']
+                al = max([s['size'] for s in l['spans'] if s['text'].strip()], default=8.0)
+                v.append([l, (q[1] + q[3]) / 2, al, sum(len(s['text'].strip()) for s in l['spans'])])
+    quien = list(range(len(v)))
+
+    def raiz(i):
+        while quien[i] != i:
+            i = quien[i]
+        return i
+    orden = sorted(range(len(v)), key=lambda i: v[i][1])
+    for n, i in enumerate(orden):
+        a, ya, ala, ca = v[i]
+        for j in orden[n + 1:]:
+            b, yb, alb, cb = v[j]
+            al = max(ala, alb)
+            if yb - ya > .7 * al:
+                break
+            if min(ca, cb) > 25 and not (a.get('form') or b.get('form')) or abs(ya - yb) > (.62 if a.get('form') or b.get('form') else .25) * al or min(ala, alb) < .6 * al:
+                continue
+            hueco = max(a['bbox'][0], b['bbox'][0]) - min(a['bbox'][2], b['bbox'][2])
+            if a.get('form') != b.get('form') and hueco <= -.6 * al:
+                fo, o = (a, b) if a.get('form') else (b, a)      # en un hueco del renglón: «su amplitud es de [π/2] radianes»
+                x0, x1 = fo['bbox'][0], fo['bbox'][2]
+                if o['bbox'][0] < x0 + 1 and o['bbox'][2] > x1 - 1 and not any(
+                        s['text'].strip() and min(s['bbox'][0] + (s['bbox'][2] - s['bbox'][0]) * len(s['text'].rstrip()) / max(1, len(s['text'])), x1) - max(s['bbox'][0], x0) > .3 * al for s in o['spans']):
+                    hueco = 0
+            tope = 2.2
+            if not (a.get('form') or b.get('form')):             # texto con texto: bien pegados, y nunca con la viñeta de la columna de al lado
+                iz, de = (a, b) if a['bbox'][0] <= b['bbox'][0] else (b, a)
+                letras = lambda l: ''.join(simbolos.traducir(s['text'], s['font'], True) for s in l['spans']).strip()
+                if letras(de)[:1] in tuple(simbolos.VINETA):
+                    continue
+                tope = 3.0 if letras(iz) in tuple(simbolos.VINETA) else 1.1
+            if -.6 * al < hueco < tope * al:
+                x, y = raiz(i), raiz(j)
+                quien[max(x, y)] = min(x, y)
+    grupos = collections.defaultdict(list)
+    for i in range(len(v)):
+        grupos[raiz(i)].append(i)
+    for g in grupos.values():
+        ls = [v[i][0] for i in sorted(g)]
+        sp = [s for l in ls for s in l['spans']]
+        salta = any(b['bbox'][0] < a['bbox'][0] - .5 * a['size'] for a, b in zip(sp, sp[1:]))
+        if len(ls) == 1 and not salta:
+            continue
+        sp.sort(key=lambda s: s['bbox'][0])
+        for a, b in zip(sp, sp[1:]):
+            if b['bbox'][0] - a['bbox'][2] > .16 * a['size'] and not a['text'].endswith(' ') and not b['text'].startswith(' '):
+                a['text'] += ' '
+        l = next((l for l in ls if not l.get('form')), ls[0])
+        l['spans'] = sp
+        q = [x['bbox'] for x in ls]
+        l['bbox'] = (min(x[0] for x in q), l['bbox'][1], max(x[2] for x in q), l['bbox'][3])
+        for o in ls:
+            if o is not l:
+                o['viva'] = False
+    for b in bs:                                                 # las cuentas de un mismo bloque, de arriba abajo
+        solas = [i for i, l in enumerate(b['lines']) if l['viva'] and l.get('form')]
+        for i, l in zip(solas, sorted((b['lines'][i] for i in solas), key=lambda l: l['bbox'][1])):
+            b['lines'][i] = l
+    solos = [bool(v) and all(l.get('form') for l in v) for b in bs for v in [[l for l in b['lines'] if l['viva']]]]
+    i = 0
+    while i < len(bs):                                           # y las de bloques seguidos, también
+        j = i
+        while j < len(bs) and solos[j]:
+            j += 1
+        if j - i > 1:
+            bs[i:j] = sorted(bs[i:j], key=lambda b: min(l['bbox'][1] for l in b['lines'] if l['viva']))
+        i = max(j, i + 1)
+
+
+def _dict_sin(p, cajas, ocultas=()):
+    """Como _dict, sin las letras que caen dentro de las fórmulas: en el lugar de cada una va su carácter (formulas.CERO + número).
+    cajas: [(x0, y0, x1, y1, altura del renglón, tamaño de la letra)]; ocultas: letras que están en el PDF y no se ven."""
+    M = p.rotation_matrix
+    bs = [b for b in p.get_text('rawdict', flags=FLAGS)['blocks'] if b['type'] == 0]
+    primera = {}
+    for ib, b in enumerate(bs):
+        for il, l in enumerate(b['lines']):
+            sp = []
+            for s in l['spans']:
+                tramo = None
+                for c in s['chars']:
+                    q = pymupdf.Rect(c['bbox']) * M
+                    if (round(q.x0, 1), round(q.y0, 1), c['c']) in ocultas:
+                        tramo = None
+                        continue
+                    an = simbolos.ancho(c['c'], s['font']) * s['size']
+                    x, y = (q.x0 + (q.x0 + an if an else q.x1)) / 2, (q.y0 + q.y1) / 2
+                    n = next((i for i, k in enumerate(cajas) if k[0] - .6 < x < k[2] + .6 and k[1] - 1 < y < k[3] + 1), None)
+                    if n is None and simbolos.es_trozo(c['c'], s['font']):   # los pedazos de un paréntesis alto quedan justo en el borde
+                        n = next((i for i, k in enumerate(cajas) if k[0] - .8 * s['size'] < x < k[2] + .8 * s['size'] and k[1] - .6 * s['size'] < y < k[3] + .6 * s['size']), None)
+                    if n is not None:
+                        primera.setdefault(n, (ib, il))
+                        tramo = None
+                        continue
+                    if tramo is None or tramo['text'][-1:].isspace() and not c['c'].isspace():
+                        tramo = {k: v for k, v in s.items() if k != 'chars'}
+                        tramo.update(text='', bbox=list(c['bbox']))
+                        sp.append(tramo)
+                    tramo['text'] += c['c']
+                    t = tramo['bbox']
+                    t[0], t[1], t[2], t[3] = min(t[0], c['bbox'][0]), min(t[1], c['bbox'][1]), max(t[2], c['bbox'][2]), max(t[3], c['bbox'][3])
+            l['spans'] = sp
+            v = [s['bbox'] for s in sp if s['text'].strip()]
+            if v:
+                l['bbox'] = (min(x[0] for x in v), min(x[1] for x in v), max(x[2] for x in v), max(x[3] for x in v))
+            l['viva'] = bool(v)
+    for n, (x0, y0, x1, y1, yc, al) in enumerate(cajas):
+        c = dict(text=' ' + chr(formulas.CERO + n) + ' ', font='', size=al, flags=0, bbox=[x0, yc - al / 2, x1, yc + al / 2])
+        nueva = dict(spans=[c], dir=(1.0, 0.0), bbox=(x0, yc - .6 * al, x1, yc + .6 * al), viva=True, form=True)
+        if n in primera:
+            ib, il = primera[n]
+            bs[ib]['lines'].insert(il, nueva)
+            primera = {k: (a, e + (a == ib and e >= il)) for k, (a, e) in primera.items()}
+        else:
+            i = sum(b['bbox'][3] < yc for b in bs)
+            bs.insert(i, dict(type=0, bbox=(x0, y0, x1, y1), lines=[nueva]))
+            primera = {k: (a + (a >= i), e) for k, (a, e) in primera.items()}
+    _mismo_renglon(bs)
+    for b in bs:
+        b['lines'] = [l for l in b['lines'] if l['viva']]
+    return [b for b in bs if b['lines']]
 
 
 def _spans(sp):
@@ -175,6 +313,11 @@ def _spans(sp):
         if 'crudo' not in s:
             s['crudo'] = s['text']
             s['text'] = simbolos.traducir(s['text'], s['font'], not any(x['text'].strip() for x in sp[:sp.index(s)]))
+    for a, b in zip(sp, sp[1:]):                                 # «π radianes»: el espacio no está guardado, pero se ve
+        if 'ymbol' in a['font'] and a['text'][-1:].strip() and b['text'][:1].isalpha() and 'ymbol' not in b['font'] and a.get('bbox') and all(simbolos.ancho(c, a['font']) for c in a['crudo']):
+            n = sum(simbolos.ancho(c, a['font']) for c in a['crudo']) * a['size']
+            if b['bbox'][0] - a['bbox'][0] - n > .17 * a['size']:
+                a['text'] += ' '
     if not any(s['flags'] & 1 for s in sp):
         return ''.join(s['text'] for s in sp)
     c = collections.Counter()
@@ -186,20 +329,24 @@ def _spans(sp):
     for i, s in enumerate(sp):
         t = s['text']
         sigue = next((x['text'] for x in sp[i + 1:] if x['text']), ' ')[:1]   # «Introducci4n»: una letra mal guardada, no una nota
-        if s['flags'] & 1 and s['size'] < .93 * cuerpo and not (sigue.isalpha() and not t.endswith(' ')) and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
+        if s['flags'] & 1 and s['size'] < .93 * cuerpo and re.fullmatch(r'\s*[-−–]\s?\d{1,2}\s*', t) and i and re.search(r'[\w)\]]$', out[-1]):
+            t = re.sub(r'[-−–]\s?', '⁻', t.strip()).translate(str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹'))      # «x⁻¹»
+        elif s['flags'] & 1 and s['size'] < .93 * cuerpo and not (sigue.isalpha() and not t.endswith(' ')) and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
             t = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), t)
         out.append(t)
     return ''.join(out)
 
 
+CONTROL = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+JI = re.compile(r'\ufffd(?=(?:²|2)\s*(?:=|\(|[<>]))')            # «�² = 6,95»: ji cuadrado
 VINETA_MALA = re.compile(r'^(?:\ufffd{1,2}(?:\s+(?=\S)|(?=[A-ZÁÉÍÓÚÑ¿¡«"“(]))|[λνυϖ]\s*(?=[A-ZÁÉÍÓÚÑ¿¡«"“(][a-záéíóúñA-ZÁÉÍÓÚÑ])|[§Øüø]\s+(?=[^\W\d]{2}))')   # un dibujo sin nombre al empezar el renglón: una viñeta
 
 
-def bloques(p, nuestra, unir=True):
+def bloques(p, nuestra, unir=True, cajas=None, ocultas=()):
     """Bloques de la página, cada uno con sus renglones: [{'t', 'x0', 'y0', 'x1', 'y1', 'c' (cuerpo), 'n' (negrita)}].
     En nuestros escaneos mejorados se usa solo la capa que pusimos (la última): el original puede traer otra vieja."""
     out = []
-    bs = _dict(p)
+    bs = _dict_sin(p, cajas, ocultas) if cajas or ocultas else _dict(p)
     if nuestra and any(s['font'].endswith('GlyphLessFont') for b in bs for l in b['lines'] for s in l['spans']):
         solo = lambda s: s['font'].endswith('GlyphLessFont')
     else:
@@ -228,7 +375,7 @@ def bloques(p, nuestra, unir=True):
                 x0, y0, x1, y1 = p.rect.height - y1, x0, p.rect.height - y0, x1
             elif sentido == (0, 1):
                 x0, y0, x1, y1 = y0, p.rect.width - x1, y1, p.rect.width - x0
-            t = VINETA_MALA.sub('• ', t)
+            t = JI.sub('χ', VINETA_MALA.sub('• ', CONTROL.sub('\ufffd', t)))
             r = dict(t=t, x0=x0, y0=y0, x1=x1, y1=y1, c=sum(s['size'] * len(s['text']) for s in sp) / n,
                      it=cursiva.de_tramos(sp) if not nuestra else [], mat=0 if nuestra else simbolos.formulas(sp),
                      n=sum(len(s['text']) for s in sp if s['flags'] & 16 or 'bold' in s['font'].lower()) > .8 * n)
@@ -272,7 +419,7 @@ def _doble(bs):
 
 def _texto(bs, cuerpo=None):
     ps, _ = parrafos([[dict(r) for r in b] for b in bs], cuerpo)
-    return ' ¶ '.join(q['t'] for q in ps)
+    return formulas.CARACTER.sub(' ', ' ¶ '.join(q['t'] for q in ps))
 
 
 def desorden(bs, cuerpo=None):
@@ -286,11 +433,11 @@ def orden_puntos(bs):
     return .8 * sentido.fluidez(t)[1] - 2 * sentido.mayusculas(t)
 
 
-def en_orden(p, nuestra, bs):
+def en_orden(p, nuestra, bs, cajas=None, ocultas=()):
     """La página leída por columnas, si así los renglones se siguen mejor que en el orden en que la guarda el PDF."""
     if sum(len(b) for b in bs) < 6:
         return bs, False
-    sueltos = [r for b in bloques(p, nuestra, unir=False) for r in b]
+    sueltos = [r for b in bloques(p, nuestra, unir=False, cajas=cajas, ocultas=ocultas) for r in b]
     nb = [b for g in sentido.ordenar(sueltos) for b in sentido.en_bloques(g)]
     if nb and orden_puntos(nb) > orden_puntos(bs) + 4:
         return nb, True
@@ -320,7 +467,224 @@ def sentido_de(p):
 CANDADO = threading.RLock()                             # MuPDF no admite dos hilos a la vez
 
 
-def por_consenso(p, tmp, idioma='spa', capa=True):
+def _con_formulas(g, k, al, mate, ws):
+    """Las fórmulas de una hoja escaneada que conviene leer aparte: [([x0, y0, x1, y1, ¿sola?], (LaTeX, seguridad, la menor))].
+    mate['todas']: un texto de matemática; si no, una que entra en el renglón («p < 0,05») ya se lee bien como texto.
+    ws: las palabras de la primera lectura, en puntos."""
+    out, P = [], palabras()
+    for x0, y0, x1, y1, sola, _ in formulas.buscar(g):
+        c = [v / k for v in (x0, y0, x1, y1)]
+        alta = c[3] - c[1] > 1.55 * al
+        if not (alta or mate.get('todas')) or c[2] - c[0] < .5 * al:
+            continue
+        yc = (c[1] + c[3]) / 2
+        dentro = [w for w in ws if c[0] - 1 < (w[0] + w[2]) / 2 < c[2] + 1 and c[1] - 1 < (w[1] + w[3]) / 2 < c[3] + 1]
+        reales = [w for w in dentro if formulas.es_texto(w[4], P.conocida) and w[5] >= 50]
+        if reales:                                               # el renglón de las palabras manda: una fracción de pisos desparejos no lo corre
+            yc = min(((w[1] + w[3]) / 2 for w in reales), key=lambda y: abs(y - yc))
+        fila = sorted((w[0], w[2], w[4]) for w in dentro if abs((w[1] + w[3]) / 2 - yc) < .55 * al and (w[5] >= 50 or len(w[4]) > 4))
+        while fila and len(fila[-1][2]) <= 3 and fila[-1][1] > c[2] - .6 * al:       # «∫ … dx» leído «de»: la red lo puso adentro por algo
+            fila = fila[:-1]
+        while fila and len(fila[0][2]) <= 3 and fila[0][0] < c[0] + .6 * al:
+            fila = fila[1:]
+        m = max(3, int(.12 * al * k))
+        ts = formulas.partir(c[0], c[2], fila, al, P.conocida)
+        for a, b in ts:
+            i, d = max(0, int(a * k) - (m if a == c[0] else 0)), int(b * k) + (m if b == c[2] else 0)
+            r = formulas.leer(g[max(0, int(y0) - m):int(y1) + m, i:d]) if d - i > 6 else ('', 0, 0)
+            if r[0] and formulas.de_verdad(r[0], mate.get('todas')):
+                l = (formulas.funciones(r[0]),) + r[1:]
+                out.append(([a, c[1], b, c[3], sola and len(ts) == 1], l + (formulas.recorte(g, i, y0 - m, d, y1 + m) if formulas.dudosa(l) else None,)))
+    return out
+
+
+DEPURA = None
+
+
+def rayas_de(p):
+    """(rayas cortas de la página, fracciones que forman con lo que tienen arriba y abajo)"""
+    if len(p.read_contents() or b'') > 3e6:                      # un mapa o un dibujo enorme: tarda y no es una fórmula
+        return [], []
+    r = formulas.trazos(p)
+    return r, formulas.fracciones(r, [l['bbox'] for b in _dict(p) for l in b['lines'] if any(s['text'].strip() for s in l['spans'])]) if r else []
+
+
+def formulas_digitales(p, trazos=(), rayas=(), mate=True):
+    """Las fórmulas de una página digital: (cajas en puntos, [(LaTeX, seguridad, la menor)]). El PDF trae sus letras, pero no cómo van
+    puestas: una red las lee de la imagen y se comprueba que estén las mismas letras. Una de un solo piso y sin signos raros se deja como texto."""
+    P = palabras()
+    with CANDADO:
+        pix = p.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
+        g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
+        zs, cs, ocultas = simbolos.zonas(p, FLAGS), [], set()
+        for b in p.get_text('rawdict', flags=FLAGS)['blocks']:
+            for l in b.get('lines', ()):
+                for s in l['spans']:
+                    for c in s['chars']:
+                        if c['c'].strip():
+                            q, t = pymupdf.Rect(c['bbox']) * p.rotation_matrix, simbolos.traducir(c['c'], s['font'])
+                            z = g[max(0, int(q.y0 * 300 / 72)):int(q.y1 * 300 / 72) + 1, max(0, int(q.x0 * 300 / 72)):int(q.x1 * 300 / 72) + 1]
+                            if q.width > 1 and z.size and int(z.max()) - int(z.min()) < 24:      # está en el PDF, pero no se ve
+                                ocultas.add((round(q.x0, 1), round(q.y0, 1), c['c']))
+                                continue
+                            an = simbolos.ancho(c['c'], s['font']) * s['size']
+                            cs.append((q.x0, q.x0 + an if an else q.x1, q.y0, q.y1, c['origin'][1], s['size'], t, simbolos.es_trozo(c['c'], s['font'])))
+        for x, y0, y1 in formulas.barras(p):
+            cerca = [c for c in cs if abs((c[2] + c[3]) / 2 - (y0 + y1) / 2) < .5 * (y1 - y0) + 2 and abs(c[0] - x) < 90]
+            if cerca:
+                z = max(c[5] for c in cerca)
+                cs.append((x - .05 * z, x + .05 * z, y0, y1, (y0 + y1) / 2 + .3 * z, z, '|', True))
+    k, cajas, leidas = 300 / 72, [], []
+
+    def fila(v):                                                 # letras de un mismo renglón → palabras
+        out = []
+        for q in sorted(v):
+            a = out[-1] if out else None
+            if a and q[0] - a[1] < .14 * q[5] and q[6].isalpha() == a[2][-1].isalpha():
+                a[1], a[2] = max(a[1], q[1]), a[2] + q[6]
+            else:
+                out.append([q[0], q[1], q[6]])
+        return [tuple(w) for w in out]
+    vistas = [[v / k for v in q[:4]] for q in formulas.buscar(g)]
+    for r in rayas:                                              # una fracción que la red no vio
+        if not any(min(r[2], q[2]) - max(r[0], q[0]) > .5 * (r[2] - r[0]) and q[1] - 2 < (r[1] + r[3]) / 2 < q[3] + 2 for q in vistas):
+            vistas.append([r[0] - 1, r[1], r[2] + 1, r[3]])
+    vistas += formulas.sueltas(cs, vistas, trazos, P.conocida)
+    filas_de = []
+    for c in vistas:                                             # varios renglones de cuentas: cada uno es una fórmula
+        v = [q for q in cs if c[0] - .6 < (q[0] + q[1]) / 2 < c[2] + .6 and c[1] - 1 < (q[2] + q[3]) / 2 < c[3] + 1]
+        al = max([q[5] for q in v if not q[7] and q[6] not in '∫∑∏√'] or [q[5] for q in v], default=10.0)
+        fs = formulas.renglones(v, [r for r in trazos if c[0] - 2 < (r[0] + r[2]) / 2 < c[2] + 2 and c[1] < r[1] < c[3]], al) if c[3] - c[1] > 1.9 * al else [v]
+        for f in fs if len(fs) > 1 else ():
+            filas_de.append([min(q[0] for q in f) - .5, min(q[2] + .1 * q[5] for q in f), max(q[1] for q in f) + .5, max(q[3] - .1 * q[5] for q in f)])
+        if len(fs) < 2:
+            filas_de.append(c)
+    vistas = filas_de
+    for c in vistas:
+        todas = [q for q in cs if c[0] - .6 < (q[0] + q[1]) / 2 < c[2] + .6 and c[1] - 1 < (q[2] + q[3]) / 2 < c[3] + 1 or
+                 q[7] and c[0] - .8 * q[5] < q[0] < c[2] + .4 * q[5] and c[1] - .6 * q[5] < (q[2] + q[3]) / 2 < c[3] + .6 * q[5]]
+        al = max([q[5] for q in todas if not q[7] and q[6] not in '∫∑∏√'] or [q[5] for q in todas], default=10.0)
+        renglones = collections.Counter()
+        for q in todas:
+            if q[5] > .8 * al and not q[7]:
+                renglones[round(q[4])] += q[1] - q[0]
+        peso = lambda y: renglones[y] + renglones.get(y - 1, 0) + renglones.get(y + 1, 0)
+        barras = sorted((r for r in trazos if not r[3] and c[0] - 2 < (r[0] + r[2]) / 2 < c[2] + 2 and c[1] < r[1] < c[3] and r[2] - r[0] < c[2] - c[0] + 6 and
+                         any(q[3] < r[1] + .35 * al and r[0] - 1 < (q[0] + q[1]) / 2 < r[2] + 1 for q in todas)), key=lambda r: r[0] - r[2])
+        eje = barras[0][1] if barras else (c[1] + c[3]) / 2      # la raya de la fracción está a la altura del medio del renglón
+        medios = [y for y in renglones if abs(y - .3 * al - eje) < (.3 if barras else .45) * al]
+        principal = max(medios or renglones, key=peso) if renglones else None
+        ws = fila([q for q in cs if principal is not None and abs(q[4] - principal) < .2 * al and q[5] > .8 * al and not q[7] and c[0] - 90 < q[0] < c[2] + 90])
+        for w in [w for w in ws if w[0] < c[0] - .6 < w[1] - 1.5 or w[0] + 1.5 < c[2] + .6 < w[1]]:      # una palabra que quedó a medias
+            if not formulas.es_texto(w[2], P.conocida):
+                c[0], c[2] = min(c[0], w[0]), max(c[2], w[1])
+            elif w[0] < c[0]:
+                c[0] = min(w[1] + .5, c[2] - 1)
+            else:
+                c[2] = max(w[0] - .5, c[0] + 1)
+        sigue = lambda w: not formulas.es_texto(w[2], P.conocida) and (len(w[2]) == 1 and w[2] not in '.,;:yoeu¿?¡!«»“”"' or w[2].isdigit() or w[2].lower() in formulas.FUNCIONES or
+                                                                       not w[2].isalnum() and w[2] not in '.,;:' and not set(w[2]) & set('¿?¡!«»“”"•–'))
+        tapa = lambda x0, x1: any(o is not c and min(o[2], x1) - max(o[0], x0) > 1 and o[1] < (c[1] + c[3]) / 2 < o[3] for o in vistas)
+        for w in [w for w in ws if w[0] > c[2] - .6]:            # y una que se cortó antes de terminar: «∫ … d|x»
+            if w[0] - c[2] > .32 * al or not sigue(w) or tapa(w[0], w[1]):
+                break
+            c[2] = w[1]
+        for w in [w for w in ws if w[1] < c[0] + .6][::-1]:
+            if c[0] - w[1] > .32 * al or not sigue(w) or w[2][-1] == ')' and not any(z[2][:1] == '(' and c[0] - 40 < z[0] < w[0] for z in ws) or tapa(w[0], w[1]):
+                break
+            c[0] = w[0]
+        ws = [w for w in ws if min(w[1], c[2]) - max(w[0], c[0]) > .3 * (w[1] - w[0])]
+        desde, hasta = c[0], c[2]
+        todas = [q for q in cs if c[0] - .6 < (q[0] + q[1]) / 2 < c[2] + .6 and c[1] - 1 < (q[2] + q[3]) / 2 < c[3] + 1 or
+                 q[7] and c[0] - .8 * q[5] < q[0] < c[2] + .4 * q[5] and c[1] - .6 * q[5] < (q[2] + q[3]) / 2 < c[3] + .6 * q[5]]
+        primero, ultimo = min((q[0] for q in todas), default=0), max((q[1] for q in todas), default=0)
+        if ws and ws[0][0] > primero + 1:                        # hay una fracción antes: no es una viñeta ni un inciso
+            pass
+        elif len(ws) > 1 and (ws[0][2] in tuple(simbolos.VINETA) + ('-', '–') and ws[1][0] - ws[0][1] > .2 * al):
+            desde = ws[0][1] + .7                                # la viñeta no es parte de la fórmula
+            ws = ws[1:]
+        elif len(ws) > 2 and re.fullmatch(r'[a-z]|\d{1,2}|[ivx]{1,4}', ws[0][2]) and ws[1][2][0] in ').' and ws[2][0] - ws[1][1] > .15 * al:
+            desde = ws[1][1] + .7                                # «c) d = …»: ni la letra del inciso
+            ws = ws[2:]
+        while len(ws) > 1 and ws[0][2] in ('.', ',', ';', ':', ')') and ws[0][0] < primero + 1:
+            desde = ws[0][1] + .5                                # «b.», partido justo antes del punto
+            ws = ws[1:]
+        while len(ws) > 1 and ws[-1][2] in ('.', ',', ';', ':') and ws[-1][1] > ultimo - 1:
+            hasta = ws[-1][0] - .5                               # ni la coma de después
+            ws = ws[:-1]
+        for a, b in formulas.partir(desde, hasta, ws if medios else [], al, P.conocida, [(q[0], q[1]) for q in todas]):   # sin letras a media altura, es toda una fracción
+            v = [q for q in todas if (a - .6 < (q[0] + q[1]) / 2 < b + .6 if not q[7] else a - .8 * q[5] < q[0] < b + .1 * q[5])]
+            if todas and not v:
+                continue
+            bases = [q[4] for q in v if q[5] > .72 * al and not q[7]]
+            if v and not any(q[7] or not (q[6].isdigit() or q[6] in '.,;:()') for q in v) and not any(a < (r[0] + r[2]) / 2 < b and c[1] < r[1] < c[3] for r in trazos):
+                continue                                         # un número, o un número con su llamada de nota
+            pisos = not v or bool(bases) and max(bases) - min(bases) > .45 * al or any(q[7] for q in v)
+            vuelve = any(z[0] < q[0] - .5 * al for q, z in zip(v, v[1:]))   # el PDF las guarda salteadas
+            voladas = principal is not None and any(q[5] < .82 * al and not q[7] and abs(q[4] - principal) > .12 * al for q in v)   # potencias, subíndices
+            rara = vuelve or voladas or any(r[3] and a - 2 < r[0] and r[2] < b + 2 and c[1] - 2 < r[1] < c[3] for r in trazos) or any(min(b, z[2]) > max(a, z[0]) and min(c[3], z[3]) > max(c[1], z[1]) for z in zs)
+            if not (pisos or rara):
+                continue
+            if v and a != c[0]:
+                a = max(a, min(q[0] for q in v) - .7)
+            if v and b != c[2]:
+                b = min(b, max(q[1] for q in v) + .7)
+            alto = [min([c[1]] + [q[2] + .1 * q[5] for q in v if q[7]]), max([c[3]] + [q[3] - .1 * q[5] for q in v if q[7]])]
+            filas = collections.defaultdict(list)
+            for q in v:
+                if not q[7]:
+                    filas[round(q[4] / max(1, .3 * al))].append(q)
+            hay, mejor, propia = formulas.contar(''.join(q[6] for q in v)), None, None
+            try:                                                 # con las letras y las rayas que guarda el PDF
+                propia = formulas.a_mano(v, [r for r in trazos if alto[0] - 1 < r[1] < alto[1] + 1], P.conocida) if v else None
+            except formulas.NoSe:
+                pass
+            for m in (.12, .3, .03):                             # y con la red, que mira la imagen; si las letras no dan, otra vez con otro margen
+                d = max(2, int(m * 10 * k))
+                i, e = (d if a == c[0] else 1), (d if b == c[2] else 1)
+                r = formulas.leer(g[max(0, int(alto[0] * k) - d):int(alto[1] * k) + d, max(0, int(a * k) - i):int(b * k) + e])
+                if not r[0]:
+                    continue
+                dif = formulas.parecido(r[0], hay) if v else (0, 0)
+                if mejor is None or dif < mejor[0]:
+                    mejor = (dif, r)
+                if mejor[0] == (0, 0) or propia:
+                    break
+            if mejor is None and propia is None:
+                continue
+            dif, (t, m, n) = mejor or ((9, 9), ('', 0, 0))
+            if v and dif[0] and not propia:
+                if 'sen' in ''.join(w[2] for f in filas.values() for w in fila(f)):
+                    u = re.sub(r'(?<![\\a-zA-Z])(?:secn|scn|secm|sem|sch|sén)(?![a-z]{2})', 'sen', t)
+                    if formulas.parecido(u, hay) < dif:
+                        t, dif = u, formulas.parecido(u, hay)
+                u = formulas.corregir(t, hay) if dif[0] else None
+                if u:
+                    t, dif = u, formulas.parecido(u, hay)
+            if v:
+                t = re.sub(r'(?<!\\)[.,;:]+$', '', t)
+                m, n = (1.0, 1.0) if not dif[0] else (m * (.9 if dif[0] < 3 else .5), n)   # las mismas letras: seguro
+            if v and not propia:
+                u = max(v, key=lambda q: q[1])                   # la coma o el punto de después queda afuera de la fórmula
+                if u[6] in '.,;:' and not t.endswith(u[6]):
+                    t += u[6]
+            if propia and not formulas.cerrada(propia) and not dif[0] and formulas.cerrada(t):
+                propia = None
+            if propia:
+                igual = formulas.normal(propia) == formulas.normal(t) or not dif[0] and formulas.forma(propia) == formulas.forma(t)
+                if DEPURA is not None:
+                    DEPURA.append((igual, propia, t, dif))
+                t, m, n = propia, 1.0 if igual or dif[0] else .95, 1.0 if igual or dif[0] else .5
+            t = formulas.con_espacios(t, [' '.join(w[2] for w in fila(f)) for f in filas.values()], P.conocida)
+            if not formulas.de_verdad(t, mate):
+                continue
+            cajas.append([a, alto[0], b, alto[1], principal - .3 * al if ws and medios else eje, al])
+            l = (t, m, n)
+            leidas.append(l + (formulas.recorte(g, a * k - 6, alto[0] * k - 6, b * k + 6, alto[1] * k + 6) if formulas.dudosa(l) else None,))
+    return cajas, leidas, ocultas
+
+
+def por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
     """Lee la página de nuevo y se queda con lo que coincide con la capa que ya traía. Si algo no cierra, la lee otra vez con
     otro modelo o a otro tamaño (hasta tres). Devuelve dict(bs, dud, arr, buenas, lecturas, orde) o None."""
     import cv2
@@ -341,7 +705,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
     if giro:
         vieja = []
     ruta = os.path.join(tmp, f'c{num}.pgm')
-    marcas, tam, hoja = [], {}, []
+    marcas, tam, hoja, tapadas, leidas, alto_letra = [], {}, [], [], [], [10.0]
 
     def imagen(dpi):
         lado = ancho * alto * (dpi / 72) ** 2
@@ -354,6 +718,8 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         for m in marcas:                                         # las llamadas de nota, tapadas: ya están leídas
             x0, y0, x1, y1 = (v * dpi / 72 for v in m['caja'])
             notas.borrar(g, (x0, x1, y0, y1), max(1, dpi // 150))
+        if tapadas:
+            formulas.tapar(g, [c[:4] for c in tapadas], dpi / 72, alto_letra[0])
         cv2.imwrite(ruta, g)
         return dpi
 
@@ -384,6 +750,16 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
                         a, vieja = b, []
                     else:
                         giro = antes
+        if mate:                                                 # un texto con fórmulas: se leen aparte y en su lugar va un relleno
+            hs = sorted(w[3] - w[1] for w in a if len(w[4]) > 3)
+            alto_letra[0] = max(5.0, hs[len(hs) // 2]) if hs else 10.0
+            e = imagen(300) / 72
+            fs = _con_formulas(cv2.imread(ruta, 0), e, alto_letra[0], mate, a)[:250]
+            if not fs:
+                return {'nada': True}
+            tapadas, leidas = [c for c, _ in fs], [r for _, r in fs]
+            a = lectura(0)
+            vieja = [w for w in vieja if not any(c[0] < (w[0] + w[2]) / 2 < c[2] and c[1] - 1 < (w[1] + w[3]) / 2 < c[3] + 1 for c in tapadas)]
         ls, pesos, con_red, con_vieja = [a], [1.0], False, False
         if red.hay():                                            # la red neuronal: se equivoca en otras cosas que Tesseract
             r = lectura_red()
@@ -408,7 +784,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
             ls.append(lectura(falta.pop(0)))
             pesos.append(1.0)
         while True:
-            rs, dud, n, arr, pide, dist = consenso.votar(ls, P, pesos, X, 1 if con_red else None, 3 if con_vieja else 2)
+            rs, dud, n, arr, pide, dist, voto = consenso.votar(ls, P, pesos, X, 1 if con_red else None, 3 if con_vieja else 2)
             if not falta:
                 break
             raras = sum(1 for r in rs for w in PALABRA.findall(r['t']) if len(w) > 3 and w.islower() and not (X.existe(w) if X else P.conocida(w)))
@@ -425,6 +801,19 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
     for r in rs:
         if r['id'] in tam:                                       # el tamaño de la letra, medido por la red
             r['tam'] = r['c'] = tam[r['id']]
+    if tapadas:
+        formulas.poner(rs, tapadas, consenso._altura, (9999,))
+    conf, sin = None, []
+    if hoja and con_red and tercero.hay():                       # las palabras en duda y las que no existen, a tres lectores más
+        h, k = hoja[0].copy(), hoja[1]
+        for m in marcas:
+            x0, y0, x1, y1 = (v * k for v in m['caja'])
+            notas.borrar(h, (x0, x1, y0, y1), 2)
+        completa = True                                          # un lector más, rápido, mira todas las palabras de la hoja
+        conf, sin = tercero.revisar(rs, h, k, voto, consenso._altura, X, completa)
+        conf = list(conf) + [int(completa)]
+    for r in rs:
+        r['l'] = [q[:4] + ((False, (num, q[4]['duda'])) if 'duda' in q[4] else ()) for q in r['l']]
     n_notas = notas.poner(rs, marcas, lambda r, x: consenso._altura(r['eje'], x)) if marcas else 0
     try:
         cursiva.en_hoja(rs, a, hoja, consenso._altura)
@@ -437,7 +826,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
-    return dict(bs=bs, dud=dud, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas, giro=giro)
+    return dict(bs=bs, dud=dud, conf=conf, sin=sin, form=leidas, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas, giro=giro)
 
 
 def ocr(im_png, tmp, idioma='spa', psm='3'):
@@ -544,13 +933,17 @@ def parrafos(bs, cuerpo=None):
     """Junta los renglones en párrafos: [{'t', 'tit'}]. Une las palabras cortadas por el guion."""
     out = []
     cortes = [0, 0]
+    pasos = sorted(r['y0'] - a['y0'] for b in bs for a, r in zip(b, b[1:]) if r['y0'] > a['y0'] + 2)
+    paso = pasos[len(pasos) // 2] if len(pasos) >= 4 else 0      # de un renglón al que sigue, en casi toda la página
     for b in bs:
         izq = sorted(r['x0'] for r in b)[len(b) // 4]
         der = max(r['x1'] for r in b)
         ancho = max(1, der - izq)
         act = None
         for i, r in enumerate(b):
-            nuevo = act is None or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
+            nuevo = act is None or bool(re.match(rf'^[{simbolos.VINETA}]\s', r['t'])) or bool(formulas.CARACTER.fullmatch(r['t'].rstrip('.,;'))) or bool(i and formulas.CARACTER.fullmatch(b[i - 1]['t'].rstrip('.,;')) and re.match(r'[^a-záéíóúñ]', r['t'])) or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
+            if act is not None and not nuevo and _sigue_inciso(act['t'], r['t']) and not b[i - 1]['t'].endswith('-'):
+                nuevo = True
             if act is not None and not nuevo:
                 a = b[i - 1]
                 alto = max(1, a['y1'] - a['y0'])
@@ -560,6 +953,11 @@ def parrafos(bs, cuerpo=None):
                     nuevo = True
                 elif abs(r['c'] - a['c']) > .22 * max(r['c'], a['c']) and cuerpo:
                     nuevo = True
+                elif not r.get('tam') and a['n'] != r['n'] and (corto or a['n'] and act['n']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']):
+                    nuevo = True                                         # digital: un título en negrita y lo que sigue
+                elif not r.get('tam') and (r['y0'] - a['y0'] > 1.45 * paso and r['y0'] - a['y1'] > .45 * alto if paso else r['y0'] - a['y1'] > .9 * alto) and not (
+                        re.match(r'^[a-záéíóúüñ]{2,}', r['t']) and not FIN.search(a['t'])) and not a['t'].endswith('-'):
+                    nuevo = True                                         # digital: un renglón en blanco en el medio
                 elif r.get('tam') and act['ren'] >= 2 and act['chico'] is not None and FIN.search(a['t']) and all(x['c'] < .86 * act['c'] / act['l'] for x in b[i:i + 2]):
                     nuevo = True                                         # la letra se achica: empiezan las notas
                 elif re.match(rf'^(?:[{simbolos.VINETA}\-–—]\s|\d{{1,2}}[.)]\s|[a-z][.)]\s)', r['t']) and (corto or FIN.search(a['t'])):
@@ -582,7 +980,7 @@ def parrafos(bs, cuerpo=None):
         q['c'] /= max(1, q['l'])
         if fin:
             a = fin[-1]
-            sigue = re.match(rf'^[{notas.CIFRA}]{{0,3}}\s*[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t'])
+            sigue = re.match(rf'^[{notas.CIFRA}]{{0,3}}\s*[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t']) and not INCISO.match(q['t'])
             guion = re.search(rf'[{LET}]-$', a['t']) and re.match(r'^[a-záéíóúüñ]', q['t'])
             tope = .25 if a['chico'] is None or q['chico'] is None else .12 if min(a['ren'], q['ren']) > 1 else .17
             if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
@@ -602,6 +1000,23 @@ def parrafos(bs, cuerpo=None):
             elif q['n'] and q['ren'] <= 2 and not q['t'].rstrip().endswith((',', ';')):
                 q['tit'] = 4
     return fin, cortes
+
+
+INCISO = re.compile(r'^(?:([a-z])|(\d{1,2})|([ivx]{1,5}))([.)])[-–]?\s')
+ROMANOS = 'i ii iii iv v vi vii viii ix x xi xii xiii xiv xv'.split()
+
+
+def _sigue_inciso(a, b):
+    """¿«b» empieza con el inciso que sigue al de «a»? («a) …» y «b) …», «1. …» y «2. …»)"""
+    x, y = INCISO.match(a), INCISO.match(b)
+    if not x or not y or x.group(4) != y.group(4):
+        return False
+    u, v = a[:x.start(4)], b[:y.start(4)]
+    if u.isdigit() and v.isdigit():
+        return int(v) == int(u) + 1
+    if u in ROMANOS and v in ROMANOS and ROMANOS.index(v) == ROMANOS.index(u) + 1:
+        return True
+    return len(u) == len(v) == 1 and ord(v) == ord(u) + 1
 
 
 SUFIJOS = set('ción ciones sión siones dad dades miento mientos mente nes res les dos das do da ble bles rio ria rios rias tivo tiva tivos tivas'.split())
@@ -648,6 +1063,8 @@ def _md(q):
         return ('#' * q['tit'] + ' ' + t.lstrip('#').strip()) if q['tit'] < 4 else '**' + t.strip() + '**'
     if re.match(VINETA, t):
         return '- ' + re.sub(VINETA, '', t)
+    if re.fullmatch(r'[-=*_ ]{12,}', t):                         # una raya hecha con guiones bajos
+        return ''
     if t[:1] in '#>' or re.fullmatch(r'[-=*_ ]{3,}', t):
         return '\\' + t
     return t
@@ -685,11 +1102,12 @@ mayusculas = sentido.mayusculas
 
 
 # ---------------------------------------------------------------- un archivo
-def _raras(ws):
-    """Palabras en minúscula que no existen (ni en las listas ni en el vocabulario técnico) y letras sueltas."""
+def _raras(ws, mate=False):
+    """Palabras en minúscula que no existen (ni en las listas ni en el vocabulario técnico) y letras sueltas (en un texto de
+    matemática, las letras sueltas y las de dos son variables)."""
     P, v = palabras(), lexico().v
-    return (sum(1 for w in ws if len(w) > 1 and w.islower() and not P.conocida(w) and w not in v) +
-            sum(1 for w in ws if len(w) == 1 and w.lower() not in 'aeouy'))
+    return (sum(1 for w in ws if len(w) > (2 if mate else 1) and w.islower() and not P.conocida(w) and w not in v) +
+            sum(1 for w in ws if len(w) == 1 and w.lower() not in 'aeouy') * (not mate))
 
 
 def _ocr_simple(p, q, ws, tmp, idioma):
@@ -727,7 +1145,7 @@ def _ocr_simple(p, q, ws, tmp, idioma):
         q['falla'] = type(e).__name__
 
 
-SIN_SIGNO = re.compile('[\ufffd\ue00b-\uf8ff]')
+SIN_SIGNO = re.compile('[\ufffd\ue00b-\uf8ff\x00-\x08\x0b-\x1f\x7f-\x9f]')
 
 
 def reponer(bs, leidos):
@@ -753,7 +1171,16 @@ def reponer(bs, leidos):
     return n
 
 
-def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
+MATE = re.compile(r'[=√∑∫±≤≥≠≈∞∂∆∈∉∪∩⊂→⇒]')
+
+
+def _parece_mate(bs, mate):
+    """¿Hay fórmulas en esta página escaneada? Cuenta los signos que no aparecen en un texto común."""
+    n = sum(1 for b in bs for r in b for w in r['t'].split() if MATE.search(w))
+    return n >= (1 if mate else 5)
+
+
+def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mate=False):
     """Páginas del PDF: [{'k' (tipo), 'bs' (bloques), 'alto', …}].
     Tipo: d digital · s escaneo con su capa · o leída acá · c leída por consenso · b en blanco · i imagen sin letras ·
     x con letras y sin leer. «cons»: las páginas escaneadas, y las digitales que guardan mal su texto, se leen por consenso."""
@@ -788,18 +1215,31 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
                 leer = True
         elif k == 'd':
             q['bs'], q['orde'] = en_orden(p, nuestra, bs)
+            nos = len(SIN_SIGNO.findall(tx))
+            if nos > max(12, .03 * len(tx)) or '\ufffd' * 4 in tx or nos > .1 * len(tx.replace(' ', '')):
+                leer = True                                      # la letra no dice qué signo es cada dibujo: se lee la imagen
+            elif nos:
+                q['nos'] = nos                                   # pocas letras sin nombre: se busca cada palabra en la imagen
             if len(ws) >= 25:
                 malas = sum(1 for w in ws if not P.conocida(w))
-                nos = len(SIN_SIGNO.findall(tx))
-                if nos and nos <= max(12, .03 * len(tx)):
-                    q['nos'] = nos                               # pocas letras sin nombre: se busca cada palabra en la imagen
-                if nos > max(12, .03 * len(tx)) or '\ufffd' * 4 in tx or malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
+                if malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
                     leer = True                                  # la letra se ve bien, pero el texto que guarda es basura
                     q['malas'] = malas / len(ws)
         pags.append(q)
+        if cons and con_ocr and not leer and q['k'] == 'd' and formulas.hay() and time.time() - t0 < CONS_MAX_SEG and (
+                mate or any(r.get('mat', 0) for b in q['bs'] for r in b) or rayas_de(p)[1]) and (sentido_de(p) or (1, 0)) == (1, 0):
+            try:                                                 # digital con fórmulas: el texto que guarda las trae desarmadas
+                cajas, leidas, ocultas = formulas_digitales(p, *rayas_de(p), mate)
+                if cajas:
+                    q['bs'], q['orde'] = en_orden(p, nuestra, _doble(bloques(p, nuestra, cajas=cajas, ocultas=ocultas)), cajas, ocultas)
+                    q['form'] = leidas
+                    ws = PALABRA.findall(formulas.CARACTER.sub(' ', ' '.join(r['t'] for b in q['bs'] for r in b)))
+                    q['n'] = len(ws)
+            except Exception as e:
+                q['falla'] = type(e).__name__
         hacer = leer or k == 's' and q['k'] == 's'
         if cons and not hacer and k == 'd' and len(ws) >= 25:    # digital: solo si el texto que guarda no se entiende
-            q['pro'] = _raras(ws) + desorden(q['bs'])
+            q['pro'] = _raras(ws, mate or bool(q.get('form'))) + desorden(q['bs'])
             nf, zf = sentido.fluidez(_texto(q['bs']))
             if nf >= 15 and zf < .8 * nf:                        # los renglones no se siguen: orden roto o palabras que faltan
                 q['pro'] += round(1.6 * nf - zf)
@@ -815,10 +1255,25 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
         q = pags[i]
         if not a_tiempo(CONS_MAX_SEG):
             return False
+        capa = len(ws) >= MINIMO and q['k'] == 's'
         try:
             with CANDADO:
                 p = d[i]
-            r = por_consenso(p, tmp, idioma, capa=len(ws) >= MINIMO and q['k'] == 's')
+            r = por_consenso(p, tmp, idioma, capa=capa)
+            if r and cons and formulas.hay() and _parece_mate(r['bs'], mate):
+                try:
+                    r2 = por_consenso(p, tmp, idioma, capa=capa, mate=dict(todas=mate))
+                    if r2 and not r2.get('nada'):                # solo si no se perdió texto por el camino
+                        todo = lambda z: ' '.join(x['t'] for b in z['bs'] for x in b)
+                        if formulas.perdidas(todo(r), todo(r2), r2['form'], P.conocida) <= max(1, .004 * len(todo(r).split())):
+                            r = r2
+                        else:
+                            r['form'] = [('', 0.0, 0.0)]         # quedó sin sacar: la página no se da por perfecta
+                except Exception as e:
+                    if DEPURA is not None:
+                        raise
+                    q['falla'] = 'fórmulas ' + type(e).__name__
+                    r['form'] = [('', 0.0, 0.0)]
         except Exception as e:
             q['falla'] = type(e).__name__
             return False
@@ -828,7 +1283,7 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
         if q['k'] == 'd' and not leer:                           # digital: se cambia solo si la lectura nueva es claramente mejor
             nw = PALABRA.findall(' '.join(x['t'] for b in r['bs'] for x in b))
             nf, zf = sentido.fluidez(_texto(r['bs']))
-            nuevo = _raras(nw) + desorden(r['bs']) + (round(1.6 * nf - zf) if nf >= 15 and zf < .8 * nf else 0)
+            nuevo = _raras(nw, mate or bool(q.get('form'))) + desorden(r['bs']) + (round(1.6 * nf - zf) if nf >= 15 and zf < .8 * nf else 0)
             if not (r['buenas'] >= .85 * ok and nuevo < .5 * q['pro']):
                 return False
         else:                                                    # escaneo: si la capa que traía se entiende mejor, queda esa
@@ -836,9 +1291,9 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
                 w = PALABRA.findall(' '.join(x['t'] for b in bs for x in b))
                 return sum(1 for z in w if len(z) > 2 and (P.conocida(z) or z in lexico().v)) - 2 * _raras(w) - 4 * desorden(bs) + orden_puntos(bs)
             if not leer and vale(r['bs']) < vale(q['bs']) - (max(8, .04 * len(ws)) if r['red'] else 2):
-                q.update(dud=r['dud'], dis=r['dist'], red=r['red'], lec=r['lecturas'], queda=1)
+                q.update(dud=r['dud'], dis=r['dist'], conf=r['conf'], red=r['red'], lec=r['lecturas'], queda=1)
                 return True
-        q.update(bs=r['bs'], k='c', giro=r['giro'], dud=r['dud'], dis=r['dist'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
+        q.update(bs=r['bs'], k='c', giro=r['giro'], dud=r['dud'], dis=r['dist'], conf=r['conf'], sin=r['sin'], form=r['form'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
                  n=sum(len(PALABRA.findall(x['t'])) for b in r['bs'] for x in b))
         return True
     if cons and con_ocr and cola:
@@ -868,13 +1323,14 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
                 pags[i]['k'] = 'x'
         elif cons and pags[i]['k'] == 's':
             pags[i]['sola'] = 1                                  # quedó con la capa que traía, sin otra lectura que la confirme
+    propias = tercero.con_el_texto(pags) if cons and tercero.hay() else 0
     toc = []
     try:
         toc = d.get_toc()
     except Exception:
         pass
     d.close()
-    return pags, dict(productor=prod[:60], nuestra=nuestra, indice=len(toc))
+    return pags, dict(productor=prod[:60], nuestra=nuestra, indice=len(toc), propias=propias)
 
 
 # «lo» subrayado se lee «To»: en mitad de una oración en castellano no hay otra cosa que pueda ser
@@ -1018,6 +1474,41 @@ def _pandoc(ruta, de):
 CURSIVA = re.compile(r'(?<![\w*\\])\*(?=[^\s*])[^*\n]+?(?<=[^\s\\])\*(?![\w*])')
 
 
+def sin_confirmar(ps, pags, id_):
+    """(tira con los recortes de las palabras en duda, {id, d: [[página, párrafo, palabra, texto, confirmaciones, qué vieron, qué
+    vieron los nuevos, antes, después, alto donde empieza, ancho]]}), para que alguien las lea y se corrijan en el .md. Si son
+    muchas no se guardan: ese texto necesita otra lectura, no que lo miren palabra por palabra."""
+    n = sum(1 for q in pags for u in q.get('sin') or [] if not u.get('listo'))
+    fo = [(p, i, l) for p, q in enumerate(pags) for i, l in enumerate(q.get('form') or []) if len(l) > 3 and l[3] is not None]
+    if n > MAX_PALABRAS or not n and not fo:
+        return None
+    filas, ims, y, vistas = [], [], 0, set()
+    for p, i, l in fo[:MAX_PALABRAS]:                            # las fórmulas en duda: [página, -1, número, LaTeX, seguridad, …, alto donde empieza, ancho, alto]
+        filas.append([p, -1, i, l[0], round(l[1], 2), [], [], '', '', y, l[3].shape[1], l[3].shape[0]])
+        ims.append(l[3])
+        y += l[3].shape[0]
+    for p, x in enumerate(ps):
+        for k, q in enumerate(x):
+            for (pg, d), w in sorted(cursiva.dudas(q['t'], q.get('it') or ()).items(), key=lambda z: z[1]):
+                u = pags[pg]['sin'][d] if pg < len(pags) and pags[pg].get('sin') and d < len(pags[pg]['sin']) else None
+                if not u or (pg, d) in vistas:
+                    continue
+                vistas.add((pg, d))
+                im = u['im']
+                filas.append([p, k, w, notas.visible(q['t'].split(' ')[w]), u['n'], u['vio'][:5], u['ex'], notas.visible(u['antes']), notas.visible(u['sigue']), y, im.shape[1]])
+                ims.append(im)
+                y += im.shape[0]
+    if not ims:
+        return None
+    a = np.full((y, max(i.shape[1] for i in ims)), 255, np.uint8)
+    for f, i in zip(filas, ims):
+        a[f[9]:f[9] + i.shape[0], :i.shape[1]] = i
+    from PIL import Image
+    b = io.BytesIO()
+    Image.fromarray((np.round(a / 85) * 85).astype(np.uint8)).save(b, 'WEBP', lossless=True, quality=80, method=4)
+    return b.getvalue(), dict(id=id_, d=filas)
+
+
 def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     """Devuelve (texto .md, datos). Levanta ValueError si el archivo no es un texto."""
     t0 = time.time()
@@ -1091,7 +1582,7 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
             cuerpo = '\n'.join(filas)
         else:
             cuerpo = _pandoc(con, 'docx')
-        cuerpo = simbolos.con_y('\n'.join(simbolos.llanas(simbolos.traducir(x, '', True)) for x in cuerpo.split('\n')))
+        cuerpo = simbolos.con_y('\n'.join(SUAVE.sub('', simbolos.llanas(simbolos.traducir(x, '', True))) for x in cuerpo.split('\n')))
         n, raras, mez, sig = medir(cuerpo)
         if n < 5 and clase in ('docx', 'doc', 'rtf'):        # un Word que solo tiene fotos: se lee como PDF
             pdf = _soffice(con, 'pdf', tmp)
@@ -1113,7 +1604,8 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
             f.write(im.convert_to_pdf())
     if not pdf:
         raise ValueError('no se pudo abrir')
-    pags, inf = leer_pdf(pdf, tmp, idioma, con_ocr, limite, cons)
+    mate = any(re.search(r'estad[ií]st|matem[aá]t|biof[ií]s|f[ií]sica\b|qu[ií]mica', u.get('materia', ''), re.I) for u in item['usos'])
+    pags, inf = leer_pdf(pdf, tmp, idioma, con_ocr, limite, cons, mate)
     if not pags:
         raise ValueError('sin páginas')
     # los renglones como se leyeron, para la ficha; con una marca, las palabras que los dos programas vieron distinto
@@ -1121,8 +1613,8 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     crudas = [[(r['x0'], r['y0'], r['x1'], r['y1'], marcar(r)) for b in q['bs'] for r in b] for q in pags] if cons else None
     ps, imp, cortes, rep = armar(pags, idioma == 'spa')
     volados = sum(len(re.findall(f'[{notas.CIFRA}]+', q['t'])) for x in ps for q in x)
-    textos = [notas.visible('\n\n'.join(_md(q) for q in x)) for x in ps]
-    med = [medir(' '.join(q['t'] for q in x)) for x in ps]
+    textos = [notas.visible('\n\n'.join(formulas.escribir(_md(q), pags[i].get('form') or []) for q in x)) for i, x in enumerate(ps)]
+    med = [medir(formulas.CARACTER.sub(' ', ' '.join(q['t'] for q in x))) for x in ps]
     tipos = ''.join(q['k'] for q in pags)
     c = collections.Counter(tipos)
     if c['s'] + c['o'] + c['c'] + c['x'] == 0:
@@ -1139,14 +1631,21 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     datos['flu'] = [sentido.fluidez(' ¶ '.join(q['t'] for q in x)) for x in ps]
     datos['sim'] = [len(SIN_SIGNO.findall(t)) for t in textos]       # signos que nadie supo leer
     datos['mat'] = [sum(r.get('mat', 0) for b in q['bs'] for r in b) if q['k'] == 'd' else 0 for q in pags]   # fórmulas
+    fo = [q.get('form') or [] for q in pags]                         # fórmulas de cada página: cuántas y cuántas quedaron dudosas
+    datos['form'] = [[len(v), sum(map(formulas.dudosa, v))] if v else 0 for v in fo]
     datos['cur'] = sum(1 for t in textos for _ in CURSIVA.finditer(t))
     if cons:
         datos.update(repu=sum(q.get('rep', 0) for q in pags))
+        if tercero.hay():                                        # de las palabras revisadas de cada página, cuántas confirmaron 0, 1, 2 y 3 lectores
+            datos['conf'] = [q.get('conf') or 0 for q in pags]
         datos.update(cons=2 if red.hay() else 1, dud=[q.get('dud', 0) for q in pags], dis=[q.get('dis', 0) for q in pags],
                      red=sum(1 for q in pags if q.get('red')), arr=sum(q.get('arr', 0) for q in pags),
                      orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),
                      lec=dict(collections.Counter(q.get('lec', 0) for q in pags if q['k'] == 'c')), solas=sum(1 for q in pags if q.get('sola')),
                      quedan=sum(1 for q in pags if q.get('queda')))
+    if cons and tercero.hay():                                   # las palabras que nadie confirmó: dónde quedaron y cómo se ven
+        datos['palabras'] = sin_confirmar(ps, pags, id_)
+        datos['npal'] = len(datos['palabras'][1]['d']) if datos['palabras'] else sum(1 for q in pags for u in q.get('sin') or [] if not u.get('listo'))
     fallas = [q['falla'] for q in pags if q.get('falla')]
     if fallas:
         datos['fallas'] = fallas[:5]
@@ -1199,6 +1698,8 @@ class Paquete:
         if os.environ.get('CON_FICHAS'):
             from . import fichas
             self.fichas = fichas.Paquete(os.environ.get('TANDA', 'base') + 'f', parte)
+        from . import fichas as fi
+        self.palabras = fi.Paquete(os.environ.get('TANDA', 'base') + 'w', parte)
         self.vaciar()
 
     def vaciar(self):
@@ -1208,6 +1709,9 @@ class Paquete:
         fi = fila.pop('ficha', None)
         if fi and self.fichas:
             self.fichas.sumar(id_, *fi)
+        pal = fila.pop('palabras', None)
+        if pal:
+            self.palabras.sumar(id_, *pal)
         self.filas.append(fila)
         if md:
             self.md.append((id_, md))
@@ -1278,4 +1782,5 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
     paq.cerrar()
     if paq.fichas:
         paq.fichas.cerrar()
+    paq.palabras.cerrar()
     print('Resumen:', dict(cuenta), flush=True)

@@ -20,6 +20,24 @@ WINGDINGS = {0x21: '✏', 0x22: '✂', 0x28: '☎', 0x2A: '✉', 0x3E: '☛', 0x
              **{0x81 + i: f'{i + 1})' for i in range(10)}, **{0x8C + i: f'{i + 1})' for i in range(10)}}
 W3 = {0x75: '►', 0x7D: '►', 0x84: '►', 0x67: '←', 0x22: '↑', 0x21: '←', 0x23: '→', 0x24: '↓', 0x70: '▲', 0x71: '▼', 0x74: '◄'}
 W2 = {0x50: '✓', 0x52: '☑', 0x53: '☒', 0x4F: '✗', 0x97: '●', 0x95: '•', 0x96: '•', 0x98: '●', 0xA2: '■', 0xA3: '□', 0xF2: '★'}
+# ancho de cada letra de Symbol, en milésimos del cuerpo: muchos PDF guardan uno cualquiera, y sin él no se ve el espacio que sigue
+_A = {32: '250 333 713 500 549 833 778 439 333 333 500 549 250 549 250 278 500 500 500 500 500 500 500 500 500 500 278 278 549 549 549 444 549 722 667 722 612 611 763 603 '
+          '722 333 631 722 686 889 722 722 768 741 556 592 611 690 439 768 645 795 611 333 863 333 658 500 500 631 549 549 494 439 521 411 603 329 603 549 549 576 521 549 549 '
+          '521 549 603 439 576 713 686 493 686 494 480 200 480 549',
+      160: '750 620 247 549 167 713 500 753 753 753 753 1042 987 603 987 603 400 549 411 549 549 713 494 460 549 549 549 549 1000 603 1000 658 823 686 795 987 768 768 823 768 '
+           '768 713 713 713 713 713 713 713 768 713 790 790 890 823 549 250 713 603 603 1042 987 603 987 603 494 329 790 790 786 713 384 384 384 384 384 384 494 494 494 494',
+      241: '329 274 686 686 686 384 384 384 384 384 384 494 494 494'}
+ANCHOS = {b + i: int(w) / 1000 for b, v in _A.items() for i, w in enumerate(v.split())}
+
+
+def ancho(c, fuente):
+    """Ancho verdadero de una letra de Symbol, en cuerpos (0: no es de Symbol)."""
+    if 'symbol' not in fuente.lower() or 'opensymbol' in fuente.lower():
+        return 0
+    n = ord(c)
+    return ANCHOS.get(n - 0xF000 if 0xF000 <= n <= 0xF0FF else n if n < 256 else 0, 0)
+
+
 VINETA = '•▪■●○►✓➢➔❖◆❑❒□➲★☞☛✗'
 ES_SIMBOLO = re.compile(r'symbol|wingding|webding|dingbat|zapfd|monotypesorts', re.I)
 PRIVADA = re.compile('[\ue00b-\uf8ff]')                  # las U+E000 a U+E00A son las cifras voladas de notas.py
@@ -96,3 +114,21 @@ def formulas(sp):
         if 'symbol' in s['font'].lower():
             n += sum(1 for c in t if (ord(c) - 0xF000 if 0xF000 <= ord(c) <= 0xF0FF else 0) in TROZOS)
     return n
+
+
+def es_trozo(c, fuente):
+    """¿Es un pedazo de un paréntesis, una llave o una integral altos?"""
+    return 'symbol' in fuente.lower() and (ord(c) - 0xF000 if 0xF000 <= ord(c) <= 0xF0FF else 0) in TROZOS or c in '⎛⎜⎝⎞⎟⎠⎡⎢⎣⎤⎥⎦⎧⎨⎩⎪⎫⎬⎭⎮'
+
+
+def zonas(p, flags):
+    """Dónde tiene la página letras de fórmula: [(x0, y0, x1, y1)] en puntos, con la hoja como se ve."""
+    import pymupdf
+    out = []
+    for b in p.get_text('dict', flags=flags)['blocks']:
+        for l in b.get('lines', ()):
+            for s in l['spans']:
+                if formulas([s]) or 'math' in s['font'].lower():
+                    r = pymupdf.Rect(s['bbox']) * p.rotation_matrix
+                    out.append((r.x0, r.y0, r.x1, r.y1))
+    return out

@@ -59,6 +59,8 @@ def nucleo(t):
     return ' '.join(x for x in (NUC.match(p).group(1) for p in t.split()) if x)
 
 
+FECHA = re.compile(r'^\W*(?:1[6-9]|20)\d\d[a-k]\W*$')
+FECHA5 = re.compile(r'^\W*(?:1[6-9]|20)\d\d\d\W*$')
 PARTES = re.compile(rf"^([^\w{L}]*)(.*?)([^\w{L}]*)$", re.S)
 PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
 
@@ -127,6 +129,13 @@ class Voto:
         empieza: puede ir con mayúscula; resto: el pedazo que quedó en el renglón de arriba («ra» de «ra-zón»); sigue: la
         palabra se corta acá. Devuelve (texto, dudosa)."""
         antes = [t for t, _, _ in cs]
+        if any(FECHA5.match(t) for t in antes):                  # «(1908b)», la segunda obra de ese año, leído «(19085)»
+            v = [x for x in cs if FECHA.match(x[0])]
+            if v:
+                return max(v, key=lambda x: (sum(y[0] == x[0] for y in v), x[1]))[0], False
+        if any(t[-1:] == '!' for t in antes):                    # «de!»: la ele final tomada por un signo
+            cs = [(t[:-1] + 'l', c, p) if t[-1:] == '!' and any(u.rstrip('.,;:)') == t[:-1] + 'l' for u in antes) else (t, c, p) for t, c, p in cs]
+            antes = [t for t, _, _ in cs]
         if sum(1 for t in antes if PUNTOS.search(t)) * 2 >= len([t for t in antes if t]) > 0:   # los puntos de un índice
             for t, c, _ in sorted(cs, key=lambda x: -x[1]):
                 m = re.match(rf'^([{L}][{L}.,;:]*)\s*[.·•…_\-=]{{4,}}', t)
@@ -174,7 +183,7 @@ class Voto:
                     s -= 1.0
             pts[n] = s
         o = sorted(g, key=lambda n: -pts[n])
-        if self.X and ' ' not in o[0] and self.X.z.get(o[0].lower(), 0) < 3.3:
+        if self.X and not resto and not sigue and ' ' not in o[0] and self.X.z.get(o[0].lower(), 0) < 3.3:
             for m in o[1:]:
                 if ' ' not in m and self.X.z.get(m.lower(), 0) - self.X.z.get(o[0].lower(), 0) >= 2.2 and self.X.z.get(m.lower(), 0) >= 5 and (
                         difflib.SequenceMatcher(None, m.lower(), o[0].lower()).ratio() >= .5):
@@ -600,7 +609,9 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             t, d = V.elegir([(_cero(t, ant, empieza), c, p) for t, c, p in cs], ant, sig, empieza, corte if i == 0 else None, sigue)
             if t:
                 sal.append(t)
-                lug.append((cel[i]['x0'], cel[i]['x1'], t, bool(d or difieren and difieren[i])))
+                como = dict(cs=[(_cero(u, ant, empieza), c, p) for u, c, p in cs], ant=ant, sig=sig, empieza=empieza, resto=corte if i == 0 else None,
+                            sigue=sigue, cast=V.castellano, dud=bool(d))      # por si hay que volver a votarla (tercero.py)
+                lug.append((cel[i]['x0'], cel[i]['x1'], t, bool(d or difieren and difieren[i]), como))
                 q = nucleo(t).lower().split()
                 ant = q[-1] if q and not re.search(r'[.,;:!?)»”"]$', t) else ''
                 empieza = bool(re.search(r'[.:!?…"“«”»(\-–—]$', t)) or not q
@@ -622,7 +633,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             out.append(dict(t=t, x0=r['x0'], y0=r['y0'], x1=r['x1'], y1=r['y1'], b=r['b'], d=ds, c=r['y1'] - r['y0'], n=False, l=lug,
                             eje=r.get('eje') or [(r['x0'], (r['y0'] + r['y1']) / 2), (r['x1'], (r['y0'] + r['y1']) / 2)], id=r['w'][0][6] if r['w'] else None))
             dud += ds
-    return out, dud, n, V.arreglos, V.pide, V.distintas
+    return out, dud, n, V.arreglos, V.pide, V.distintas, V
 
 
 def en_bloques(rs):

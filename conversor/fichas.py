@@ -96,7 +96,9 @@ def _limpia(g):
     m = cv2.resize(cv2.dilate(g, np.ones((9, 9), np.uint8)), None, fx=.12, fy=.12, interpolation=cv2.INTER_AREA)
     m = cv2.resize(cv2.medianBlur(m, 15), (g.shape[1], g.shape[0])).astype(np.float32)
     r = np.clip(g.astype(np.float32) / np.maximum(m, 60) * 255, 0, 255)
-    return np.clip((r - 60) * 255 / 165, 0, 255).astype(np.uint8)
+    r = np.clip((r - 60) * 255 / 165, 0, 255)
+    oscuro = np.clip((170 - m) / 40, 0, 1)                       # un dibujo o un cuadro de fondo oscuro queda como está
+    return (r * (1 - oscuro) + g * oscuro).astype(np.uint8)
 
 
 def _webp(g):
@@ -129,7 +131,9 @@ def de_texto(pdf, pags, crudas, datos, id_):
         return None
     def riesgo(k):
         q = pags[k]
-        return 4 * (q.get('dud', 0) + .045 * q.get('dis', 0)) + sum(min(v, 2) for v in datos['r'].get(k, {}).values()) + 2 * datos['s'][k]
+        c = q.get('conf')                                        # con los lectores extra, las palabras que no quedaron confirmadas
+        u = .35 * c[0] + .08 * c[1] if c else q.get('dud', 0) + .045 * q.get('dis', 0)
+        return 4 * u + sum(min(v, 2) for v in datos['r'].get(k, {}).values()) + 2 * datos['s'][k]
     n = max(cand, key=lambda k: (riesgo(k), -abs(k - len(t) / 2)))
     p = d[n]
     dpi = int(min(300, (45e6 / (p.rect.width * p.rect.height)) ** .5 * 72))

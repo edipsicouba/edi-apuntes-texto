@@ -39,7 +39,7 @@ permissions:
   contents: write                # solo para el latido mensual (GitHub apaga lo programado sin actividad)
 
 concurrency:
-  group: convertir${{ inputs.modo == 'fichas' && '-fichas' || startsWith(inputs.tanda, 'prueba') && format('-{0}', inputs.tanda) || '' }}      # las fichas no cambian nada: pueden ir a la vez que lo demás
+  group: convertir${{ inputs.modo == 'fichas' && '-fichas' || (inputs.modo == 'consenso' || startsWith(inputs.tanda, 'prueba')) && format('-{0}', inputs.tanda) || '' }}      # las fichas y la segunda lectura no cambian nada: pueden ir a la vez que lo demás
   cancel-in-progress: false
 
 jobs:

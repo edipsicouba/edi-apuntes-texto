@@ -123,18 +123,20 @@ def ordenar(us):
 
 def acomodar(p, bs):
     """Los bloques de la hoja en el orden en que se leen, si el PDF los trae salteados: (bloques, ¿se cambió algo?)."""
+    costado = [b for b in bs if b.get('costado')]
+    bs = [b for b in bs if not b.get('costado')]
     if p.rotation or sum(len(b['lines']) for b in bs) < 4 or not all(l['dir'][0] > .99 for b in bs for l in b['lines']):
-        return bs, False
+        return bs + costado, False
     us = unidades(p, bs)
     hay = sum(1 for u in us if u['c'] is not None)
     if not hay or len(us) < 3 or len(us) > 150:
-        return bs, False
+        return bs + costado, False
     n = saltos(us)
     if not n:
-        return bs, False
+        return bs + costado, False
     nu = ordenar(us)
     if saltos(nu) >= n:
-        return bs, False
+        return bs + costado, False
     out = []
     for u in nu:
         for b in u['b']:
@@ -142,4 +144,4 @@ def acomodar(p, bs):
                 for l in b['lines']:
                     l.setdefault('celda', ('recuadro', u['c']))
             out.append(b)
-    return out, True
+    return out + costado, True

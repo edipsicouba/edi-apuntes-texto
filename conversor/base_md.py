@@ -261,16 +261,92 @@ def _dict(p):
         for b in bs:
             for l in b['lines']:
                 l['spans'] = [q for s in l['spans'] for q in _partir(s, s['chars'], subs)]
+    costado = [] if nuestra else _de_costado(bs)                 # lo escrito de costado (un sello en el margen, el eje de un gráfico) no frena lo demás
+    bs = [b for b in bs if b['lines']]
     if not nuestra and all(l['dir'][0] > .99 for b in bs for l in b['lines']):
         _con_vinetas(p, bs)
+        _de_grafico(bs)
         _levantadas(bs)
         _pegar(bs)
         bs = [b for b in bs if b['lines']]
     if not nuestra:
         _separar_vinetas(bs)
-    return bs
+    return bs + costado
 
 
+EJE = re.compile(r'([-−]?)(\d{1,4})(?:[.,](\d{1,3}))?\s?%?')
+
+
+def _de_grafico(bs):
+    """Marca los números de los ejes de un gráfico: cuatro o más, a la misma distancia uno de otro y que crecen siempre lo mismo (0, 20, 40, 60…).
+    No cuentan los que están en la fila de un cuadro: ahí cada número tiene algo escrito a su lado, a la misma altura exacta."""
+    ls, otros = [], []
+    for b in bs:
+        for l in b['lines']:
+            sp = [s for s in l['spans'] if s['text'].strip()]
+            if not sp:
+                continue
+            t, y, x0, x1, z = ''.join(s['text'] for s in l['spans']).strip(), sp[0]['origin'][1], min(s['bbox'][0] for s in sp), max(s['bbox'][2] for s in sp), sp[0]['size']
+            m = EJE.fullmatch(t)
+            otros.append((y, x0, x1, id(l)))
+            if m:
+                ls.append(dict(l=l, v=(-1 if m.group(1) else 1) * float(m.group(2) + '.' + (m.group(3) or '0')), y=y, x0=x0, x1=x1, z=z))
+            else:
+                v = t.split()
+                if len(v) >= 4 and all(EJE.fullmatch(w) for w in v) and x1 - x0 > 2.2 * sum(len(w) for w in v) * z * .5:      # todo el eje en un renglón
+                    w = [float(re.sub(r'[^\d.]', '', k.replace(',', '.')) or 0) for k in v]
+                    if _pareja(w):
+                        l['eje'] = True
+    for uno, otro in (('x1', 'y'), ('x0', 'y'), ('y', 'x1'), ('y', 'x0')):
+        v = sorted((o for o in ls if not o['l'].get('eje')), key=lambda o: o[uno])
+        i = 0
+        while i < len(v):
+            j = i
+            while j + 1 < len(v) and v[j + 1][uno] - v[i][uno] < 2.2:
+                j += 1
+            g = sorted(v[i:j + 1], key=lambda o: o[otro])
+            i = j + 1
+            a = 0
+            while a + 3 < len(g):                                # la tira pareja más larga que empieza en «a»
+                paso, suma = g[a + 1][otro] - g[a][otro], g[a + 1]['v'] - g[a]['v']
+                c = a + 1
+                while c + 1 < len(g) and abs(g[c + 1][otro] - g[c][otro] - paso) < .12 * paso + .6 and abs(g[c + 1]['v'] - g[c]['v'] - suma) < 1e-6:
+                    c += 1
+                tira = g[a:c + 1]
+                if len(tira) >= 4 and paso > tira[0]['z'] and (abs(suma) >= 5 or suma and abs(suma) < 1):
+                    ids = {id(o['l']) for o in tira}
+                    if uno == 'y':
+                        al_lado = sum(any(k not in ids and abs((p0 + p1) / 2 - (o['x0'] + o['x1']) / 2) < 2.5 and 2 < abs(y - o['y']) < 2.4 * o['z'] for y, p0, p1, k in otros) for o in tira)
+                    else:
+                        al_lado = sum(any(k not in ids and abs(y - o['y']) < .07 * o['z'] for y, p0, p1, k in otros) for o in tira)
+                    if al_lado < .5 * len(tira):
+                        for o in tira:
+                            o['l']['eje'] = True
+                a = c
+    return
+
+
+def _pareja(w):
+    """¿Los números crecen (o bajan) siempre lo mismo, de a cinco o más, o de a menos de uno?"""
+    d = w[1] - w[0]
+    return (abs(d) >= 5 or d and abs(d) < 1) and all(abs(b - a - d) < 1e-6 for a, b in zip(w, w[1:]))
+
+
+def _de_costado(bs):
+    """Saca de los bloques los renglones que no van derechos, si son los menos, y los devuelve aparte: van al final."""
+    de = {id(l) for b in bs for l in b['lines'] if l['dir'][0] <= .99}
+    if not de or len(de) > .5 * sum(len(b['lines']) for b in bs):
+        return []
+    out = []
+    for b in bs:
+        v = [l for l in b['lines'] if id(l) in de]
+        if v:
+            out.append(dict(b, lines=v, costado=True))
+            b['lines'] = [l for l in b['lines'] if id(l) not in de]
+    return out
+
+
+ROTULO_TABLA = re.compile(r'(?:Tabla|TABLA|Cuadro|CUADRO|Figura|FIGURA|Fig\.|Gráfico|GRÁFICO|Gráfica|Table|TABLE|Figure|FIGURE)\s?(?:\d{1,3}|[IVX]{1,5})(?:[.-]\d{1,2})?[.:]?')
 MARCA_ITEM = re.compile(r'\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})[.)\]]-?|\[\d{1,3}\]')
 LLAMADA = re.compile(r'\d{1,3}(?:\s?[,;–-]\s?\d{1,3})?|\*{1,3}')
 
@@ -340,7 +416,7 @@ def _pegar(bs):
     ls = []
     for b in bs:
         for l in b['lines']:
-            sp = [s for s in l['spans'] if s['text'].strip()]
+            sp = [s for s in l['spans'] if s['text'].strip()] if not l.get('eje') else ()
             if sp:
                 m = max(sp, key=lambda s: len(s['text'].strip()))
                 u = [s['bbox'] for s in sp]
@@ -401,13 +477,27 @@ def _pegar(bs):
             sumar(r, o, True)
     for a in sorted((o for o in ls if o['v']), key=lambda o: o['x0']):       # y los pedazos de un mismo renglón que se tocan («enferme-» + «dad»)
         while a['v']:
-            sigue = [x for x in cerca(a) if x['x0'] > a['x0'] and abs(x['y'] - a['y']) < .15 * max(a['z'], x['z']) and -.5 * a['z'] < x['x0'] - a['x1'] < (1.5 if x['b'] is a['b'] else .6) * max(a['z'], x['z'])
+            sigue = [x for x in cerca(a) if x['x0'] > a['x0'] and abs(x['y'] - a['y']) < .15 * max(a['z'], x['z']) and -.5 * a['z'] < x['x0'] - a['x1'] < (1.5 if x['b'] is a['b'] else 2.6 if ROTULO_TABLA.fullmatch(a['t']) else .6) * max(a['z'], x['z'])
                      and .72 < (x['aba'] - x['arr']) / max(1, a['aba'] - a['arr']) < 1.4]
             if not sigue:
                 break
             r = min(sigue, key=lambda x: x['x0'])
             if r['x0'] - a['x1'] > .12 * a['z'] and not r['l']['spans'][0]['text'].startswith(' ') and not a['l']['spans'][-1]['text'].endswith(' '):
                 r['l']['spans'][0]['text'] = ' ' + r['l']['spans'][0]['text']
+            a['t'] = (a['t'] + (' ' if r['x0'] - a['x1'] > .12 * a['z'] else '') + r['t'])[-60:]
+            sumar(a, r)
+    vivos = [o for o in ls if o['v']]                            # un renglón justificado, con las palabras muy separadas: la que sigue no abre una columna
+    abre = collections.Counter(round(o['x0']) for o in vivos)
+    for a in sorted(vivos, key=lambda o: o['x0']):
+        while a['v'] and re.search(r'[a-záéíóúñ,;]$', a['t']):
+            sigue = [x for x in cerca(a) if x['x0'] > a['x0'] and abs(x['y'] - a['y']) < .06 * a['z'] and abs(x['z'] - a['z']) < .05 * a['z'] and 0 < x['x0'] - a['x1'] < 2.2 * a['z'] and re.match(r'[a-záéíóúñ]', x['t'])
+                     and sum(abre[round(x['x0']) + i] for i in (-1, 0, 1)) < 3]
+            if not sigue:
+                break
+            r = min(sigue, key=lambda x: x['x0'])
+            if not r['l']['spans'][0]['text'].startswith(' ') and not a['l']['spans'][-1]['text'].endswith(' '):
+                r['l']['spans'][0]['text'] = ' ' + r['l']['spans'][0]['text']
+            a['t'] = (a['t'] + ' ' + r['t'])[-60:]
             sumar(a, r)
 
 
@@ -657,6 +747,7 @@ def bloques(p, nuestra, unir=True, cajas=None, ocultas=(), bs=None):
                      it=cursiva.de_tramos(sp) if not nuestra else [], mat=0 if nuestra else simbolos.formulas(sp),
                      n=sum(len(s['text']) for s in sp if cursiva.es_negrita(s)) > .7 * n)
             r['su'] = subrayado.cuanto(r['it'])
+            r['fu'] = re.split(r'[-,]', max(sp, key=lambda s: len(s['text']))['font'].split('+')[-1])[0]
             if not nuestra and sentido == (1, 0) and ITEM.match(t):      # dónde empieza el texto de un ítem, después de su marca
                 v = [s for s in sp if s['text'].strip()]
                 m = ITEM.match(t).group().strip()
@@ -664,6 +755,10 @@ def bloques(p, nuestra, unir=True, cajas=None, ocultas=(), bs=None):
                     r['tx'] = v[1]['bbox'][0]
             if l.get('celda'):
                 r['celda'] = l['celda']
+            if l.get('eje'):                              # un número del eje de un gráfico: no va al texto
+                r['eje'] = True
+                out.append([r])
+                continue
             if len(t) > 3:                                # el mismo renglón impreso dos veces (sombras y negritas simuladas)
                 q = (t, round(x0 / 3), round(y0 / 3))
                 if any((t, q[1] + i, q[2] + j) in vistos for i in (-1, 0, 1) for j in (-1, 0, 1)):
@@ -789,12 +884,15 @@ def _con_tablas(p, base, repetidas=frozenset()):
 
     def poner(tipo, caja, filas, fuera, **mas):
         celdas = [[armar_celda(c) for c in f] for f in filas]
-        mas['titulo'] = tipo != 'puntas' and len(celdas) > (1 if tipo == 'cuadro' else 2) and all(negra(c) for c in celdas[0] if c) and sum(bool(c) for c in celdas[0]) >= max(2, .6 * len(celdas[0])) and not all(
+        mas['titulo'] = mas.get('titulo') or tipo != 'puntas' and len(celdas) > (1 if tipo == 'cuadro' else 2) and all(negra(c) for c in celdas[0] if c) and sum(bool(c) for c in celdas[0]) >= max(2, .6 * len(celdas[0])) and not all(
             negra(c) for f in celdas[1:3] for c in f if c)
         tabs.append(dict(tipo=tipo, caja=caja, filas=celdas, **mas))
         return _poner_tabla(base, len(tabs) - 1, caja, fuera)
 
-    for cu in tablas.con_lineas(hor, ver, _subrayas(p)):
+    dibujados = tablas.con_lineas(hor, ver, _subrayas(p))
+    for t in tablas.de_reglas(hor, _subrayas(p), base, [cu.caja for cu in dibujados]):
+        base = poner('cuadro', t['caja'], t['filas'], t['fuera'], titulo=t['titulo'])
+    for cu in dibujados:
         dentro = {k: [(l, q) for l, q in v if id(l) not in fijas] for k, v in tablas.repartir(base, cu).items() if k is not None}
         ifi = sorted({i for i, _ in dentro if dentro[i, _]})
         if len({j for _, j in dentro}) == 1 and len(ifi) > 1:    # sin rayas verticales: las columnas son los blancos
@@ -1685,14 +1783,20 @@ def alinear(ps, bs, ancho):
         w = d - a
         if w < .2 * ancho or x1 > d + .05 * w:
             continue
+        ss = collections.Counter(round(z[0]['x0'] - a) for z in ([x['rs'] for x in ps if x.get('rs')]) if .8 * al < z[0]['x0'] - a < .16 * w)
+        sang = next((s for s, n in ss.most_common(1) if n >= 2), 0)
         # el lugar donde empiezan otros renglones es una sangría, no una alineación
         sangria = lambda r: sum(1 for z in todos if abs(z['x0'] - r['x0']) < .2 * al and not any(z is k for k in rs)) >= 3
         if re.match(rf'^(?:[{simbolos.VINETA}–—-]\s|\d{{1,3}}[.)]\s|[a-z][.)]\s)', q['t']):
             continue
-        if all(abs((r['x0'] + r['x1']) / 2 - (a + d) / 2) < .022 * w for r in rs) and any(r['x0'] - a > .06 * w for r in rs) and not all(sangria(r) for r in rs):
+        if sang and len(rs) < 5 and all(abs((r['x0'] + r['x1']) / 2 - (a + sang + d) / 2) < .004 * w for r in rs) and any(r['x0'] - a > 1.3 * sang for r in rs):
+            q['al'] = 'c'                                        # al medio, pero de un renglón con sangría: así lo centra el Word
+        elif all(abs((r['x0'] + r['x1']) / 2 - (a + d) / 2) < .022 * w for r in rs) and any(r['x0'] - a > .06 * w for r in rs) and not all(sangria(r) for r in rs):
             q['al'] = 'c'
         elif len(rs) < 4 and all(abs((r['x0'] + r['x1']) / 2 - (a + d) / 2) < .006 * w for r in rs) and any(r['x0'] - a > .02 * w for r in rs) and not any(sangria(r) for r in rs):
             q['al'] = 'c'                                        # un título al medio, casi tan largo como el renglón
+        elif any(z['x1'] < x0 + 1 and z['y1'] > rs[0]['y0'] + 2 and z['y0'] < rs[-1]['y1'] - 2 for z in todos):
+            continue                                             # tiene texto a la izquierda, a su altura: es la otra columna
         elif all(abs(r['x1'] - d) < .014 * w for r in rs) and rs[0]['x0'] - a > .2 * w and not any(sangria(r) for r in rs):
             q['al'] = 'd'
         elif x0 - a > .34 * w and not any(sangria(r) for r in rs) and (len(rs) > 1 or x1 > a + .9 * w) and not re.match(r'^\(?[ivx\d]{1,4}\)', q['t']):
@@ -1913,6 +2017,8 @@ def parrafos(bs, cuerpo=None, ritmo=None):
                 sigue, lista = None, True                        # una lista de direcciones
             if cuerpo and sigue and q['chico'] is None and q['pri']['y1'] < a['ult']['y0'] and q['pri']['x0'] < a['ult']['x0'] + 1:
                 sigue = None
+            if cuerpo and sigue and a['ult'].get('fu') != q['pri'].get('fu') and not (0 < q['pri']['y0'] - a['ult']['y0'] < 2.2 * (a['ult']['y1'] - a['ult']['y0']) and min(a['ult']['x1'], q['pri']['x1']) > max(a['ult']['x0'], q['pri']['x0'])):
+                sigue = None                                     # otra letra y en otro lugar de la hoja: el rótulo de un gráfico, no la oración que sigue
             tope = .25 if a['chico'] is None or q['chico'] is None else .12 if min(a['ren'], q['ren']) > 1 else .17
             if cuerpo and not sigue and not guion and not lista and not (q['afu'] and a['fr']) and q['chico'] is None and a['n'] == q['n'] and not INCISO.match(q['t']) and not re.match(rf'^[{simbolos.VINETA}\-–—]\s|^\d{{1,3}}[.)]', q['t']):
                 u, r = a['ult'], q['pri']                        # digital: el PDF corta un bloque cuando cambia la sangría
@@ -2022,11 +2128,11 @@ def _md(q):
         return f'<{e} align="{"center" if q["al"] == "c" else "right"}">{"<strong>" + t + "</strong>" if q.get("tit") == 4 else t}</{e}>'
     if q.get('tit') and re.match(VINETA, t):                     # una viñeta en letra grande o negrita sigue siendo una viñeta
         x = re.sub(VINETA, '', t).strip()
-        return '- ' + ('**' + x + '**' if q['tit'] == 4 and x else x)
+        return '* ' + ('**' + x + '**' if q['tit'] == 4 and x else x)
     if q.get('tit'):
         return ('#' * q['tit'] + ' ' + t.lstrip('#').strip()) if q['tit'] < 4 else '**' + t.strip() + '**'
     if re.match(VINETA, t):
-        return '- ' + re.sub(VINETA, '', t)
+        return '* ' + re.sub(VINETA, '', t)                      # un ítem con viñeta; el que en la hoja lleva un guion queda con su guion
     if re.fullmatch(r'[-=*_ ]{12,}', t):                         # una raya hecha con guiones bajos
         return ''
     if t[:1] in '#>' or re.fullmatch(r'[-=*_ ]{3,}', t):
@@ -2375,6 +2481,8 @@ def armar(pags, castellano=True):
                         r['t'] = sentido.de_mac(r['t'])
     sueltos = sacar_numeros(pags) if len(pags) >= 4 else {}
     for i, q in enumerate(pags):
+        if q['k'] == 'd':                                    # los ejes de un gráfico quedan en la ficha, como lo que no pasa al .md
+            q['bs'] = [b for b in q['bs'] if not (len(b) == 1 and b[0].get('eje'))]
         q['bs'], n = sacar_bordes(q['bs'], q['alto'], rep)
         nums.append(sueltos.get(i, n))
     # cuerpo de letra del texto (solo páginas digitales: en un escaneo el tamaño no es confiable)

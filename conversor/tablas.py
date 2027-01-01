@@ -215,6 +215,153 @@ def compactar(filas):
     return [g for g in grupos if any(any(llena[j]) for j in g)] or [[0]]
 
 
+# ---------------------------------------------------------------- cuadros de tres rayas
+def de_reglas(hor, usadas, bs, cajas=()):
+    """Los cuadros de las revistas: una raya arriba, otra debajo del encabezado y otra al final, sin rayas verticales. Las columnas son los
+    blancos que bajan de punta a punta. bs: los bloques de la página → [dict(caja, filas=[[[renglón, …] por columna], …], fuera={id}, titulo)]."""
+    h = [x for x in hor if x[1] - x[0] > 90 and not any(abs(x[2] - u[2]) < .8 and abs(x[0] - u[0]) < 1.5 for u in usadas)]
+    if len(h) < 2 or len(h) > 400:
+        return []
+    libre = lambda y0, y1, x0, x1: not any(min(y1, c[3]) - max(y0, c[1]) > 2 and min(x1, c[2]) - max(x0, c[0]) > 2 for c in cajas)
+    grupos = []
+    for x in sorted(h, key=lambda x: x[2]):
+        g = next((g for g in grupos if abs(g[0][0] - x[0]) < 3.5 and abs(g[0][1] - x[1]) < 3.5), None)
+        if g is None:
+            grupos.append([x])
+        elif x[2] - g[-1][2] > 3:
+            g.append(x)
+    ls = [o for b in bs for l in b['lines'] if l['dir'][0] > .99 and not l.get('celda') and not l.get('form') for o in [pedazo(l)] if o and not CARACTER.search(o['t'])]
+    out = []
+    for g in grupos:
+        x0, x1, ys = g[0][0], g[0][1], [x[2] for x in g]
+        bandas = []
+        for a, b in zip(ys, ys[1:]):
+            v = [o for o in ls if a < o['y'] - .25 * o['z'] and o['y'] < b + 1 and x0 - 4 < (o['x0'] + o['x1']) / 2 < x1 + 4] if libre(a, b, x0, x1) else []
+            bandas.append(dict(y0=a, y1=b, v=v, f=renglones_de(v)))
+        # una banda en columnas: en casi todos sus renglones hay dos pedazos o más, separados y cortos
+        col = [bool(b['f']) and sum(len(f) > 1 for f in b['f']) >= max(1, .45 * len(b['f'])) for b in bandas]
+        i = 0
+        while i < len(bandas):
+            j = i
+            while j < len(bandas) and col[j]:
+                j += 1
+            if j > i:
+                t = _tres_rayas(bandas[i:j], x0, x1, [x for x in h if x[0] > x0 - 3 and x[1] < x1 + 3 and x[1] - x[0] < .92 * (x1 - x0)])
+                if t:
+                    out.append(t)
+            i = max(j, i + 1)
+    return out
+
+
+def renglones_de(v):
+    """Los pedazos que están a la misma altura, de izquierda a derecha: [[pedazo, …], …]."""
+    filas = []
+    for o in sorted(v, key=lambda o: (o['y'], o['x0'])):
+        f = next((f for f in filas[-4:] if abs(f[0]['y'] - o['y']) < .3 * max(f[0]['z'], o['z'])), None)
+        if f is None:
+            filas.append([o])
+        else:
+            f.append(o)
+    return [sorted(f, key=lambda o: o['x0']) for f in filas]
+
+
+def _calles(filas, x0, x1, z):
+    """Los blancos que bajan por todas las filas: [x de cada corte]."""
+    usa = [f for f in filas if len(f) > 1]
+    n = len(usa)
+    if n < 2:
+        return []
+    puntas = sorted({round(o['x1'], 1) for f in usa for o in f} | {round(o['x0'], 1) for f in usa for o in f})
+    cortes, act = [], None
+    for a, b in zip(puntas, puntas[1:]):
+        m = (a + b) / 2
+        cruza = sum(any(o['x0'] < m < o['x1'] for o in f) for f in usa)
+        if cruza <= (.06 * n if n > 12 else 0):
+            act = [act[0], b] if act and act[1] >= a - .01 else [a, b]
+            if not cortes or cortes[-1] is not act:
+                if cortes and cortes[-1][0] == act[0]:
+                    cortes[-1] = act
+                else:
+                    cortes.append(act)
+        else:
+            act = None
+    sal = []
+    for a, b in cortes:
+        m = (a + b) / 2
+        dos = sum(any(o['x1'] <= m + .5 for o in f) and any(o['x0'] >= m - .5 for o in f) for f in usa)
+        if b - a > (.45 if n >= 6 else .8) * z and dos >= .5 * n:
+            sal.append(m)
+    return sal
+
+
+def _tres_rayas(bandas, x0, x1, cortas):
+    """Una tira de bandas entre rayas del mismo largo → la tabla, o None."""
+    todo = [o for b in bandas for o in b['v']]
+    z = sorted(o['z'] for o in todo)[len(todo) // 2]
+    cabeza = bandas[0] if len(bandas) > 1 and len(bandas[0]['f']) <= 6 else None
+    cuerpo = bandas[1:] if cabeza else bandas
+    fc = [f for b in cuerpo for f in b['f']]
+    if len(fc) < (2 if cabeza else 3) or len(todo) < 6:
+        return None
+    cortes = _calles(fc, x0, x1, z) if len(fc) > 2 else _calles(fc + (cabeza['f'] if cabeza else []), x0, x1, z)
+    if not cortes:
+        return None
+    if cabeza:                                                   # un corte que atraviesa todo lo del encabezado no es un corte
+        ca = [o for f in cabeza['f'] for o in f]
+        firmes = [c for c in cortes if sum(o['x0'] < c - 1.5 and o['x1'] > c + 1.5 for o in ca) < max(1, len(ca))]
+        cortes = firmes or cortes
+    k = len(cortes) + 1
+    col = lambda o: sum(c < (o['x0'] + o['x1']) / 2 for c in cortes)
+    largo = lambda f: max(len(o['t']) for o in f)
+    sigue = sum(1 for c in range(k) for a, b in zip(fc, fc[1:]) for u in [[o for o in a if col(o) == c]] for w in [[o for o in b if col(o) == c]] if u and w and len(u[-1]['t']) > 25 and re.match(r'^[a-záéíóúüñ]', w[0]['t']) and not FIN.search(u[-1]['t']))
+    pares = sum(1 for f in fc if len(f) > 1)
+    if k == 2 and sigue > .25 * len(fc) and len(bandas) < 4 or len(bandas) < 3 and sorted(largo(f) for f in fc)[len(fc) // 2] > 60 or pares < .5 * len(fc):
+        return None                                              # texto en columnas entre dos rayas
+    filas = []
+
+    def celdas(v):
+        out = [[] for _ in range(k)]
+        for o in v:
+            c = [n for n, x in enumerate(cortes) if o['x0'] < x - 1.5 and o['x1'] > x + 1.5]
+            out[c[0] if c else col(o)].append(o)                 # lo que tapa varias columnas va en la primera
+        return out
+    if cabeza:                                                   # el encabezado es una fila; si tiene rayas cortas adentro, una por cada piso
+        pisos = sorted({round(h[2]) for h in cortas if cabeza['y0'] + 3 < h[2] < cabeza['y1'] - 3 and not any(min(h[1], c[1]) - max(h[0], c[0]) < 0 and False for c in cortas)})
+        de = lambda o: sum(p < o['y'] - .25 * o['z'] for p in pisos)
+        for p in range(len(pisos) + 1):
+            v = [o for o in cabeza['v'] if de(o) == p]
+            if v:
+                filas.append(celdas(v))
+    nc = len(filas)
+    enteras = len(cuerpo) >= 3 and sum(len(b['f']) for b in cuerpo) <= 4 * len(cuerpo) and sum(len(b['f']) > 1 for b in cuerpo) > .3 * len(cuerpo)      # una raya por fila: cada banda es una fila
+    for b in cuerpo:
+        if enteras:
+            filas.append(celdas(b['v']))
+            continue
+        ant = None
+        for f in b['f']:
+            c = celdas(f)
+            hay = [n for n, x in enumerate(c) if x]
+            junto = False
+            if ant is not None:
+                otras = [n for n, x in enumerate(ant) if x]
+                cerca = f[0]['y'] - max(o['y'] for x in ant for o in x) < 1.75 * z
+                if cerca and len(hay) < max(2, .6 * len(otras)) and all(ant[n] for n in hay) and not any(re.fullmatch(r'[\d.,%()±<>=\s*-]+', o['t']) for o in f):
+                    u, w = ant[hay[0]][-1]['t'], f[0]['t']
+                    junto = hay[0] > 0 or bool(re.match(r'^[a-záéíóúüñ(]', w)) or bool(CUELGA.search(u))
+            if junto:
+                for n in hay:
+                    ant[n] += c[n]
+            else:
+                filas.append(c)
+                ant = c
+    llenas = sum(bool(c) for f in filas for c in f)
+    if len(filas) < 3 or llenas < .45 * len(filas) * k:
+        return None
+    orden = lambda c: [o['l'] for o in sorted(c, key=lambda o: (round(o['y'] / 3), o['x0']))]
+    return dict(caja=(x0, bandas[0]['y0'], x1, bandas[-1]['y1']), filas=[[orden(c) for c in f] for f in filas], fuera={id(o['l']) for o in todo}, titulo=nc == 1 or nc > 1)
+
+
 # ---------------------------------------------------------------- renglones y pedazos
 def pedazo(l):
     """Un renglón del PDF, con lo que hace falta para buscar columnas."""

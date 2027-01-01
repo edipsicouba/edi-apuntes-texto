@@ -312,8 +312,8 @@ def base(limite):
         with gzip.open(os.path.join(os.path.dirname(__file__), 'segunda.json.gz'), 'rt', encoding='utf-8') as f:
             seg = json.load(f)
         hay = {x['id']: x for x in lista}
-        # los digitales ya están leídos: se miran de nuevo solo los que por dentro son un escaneo (salvo que se pidan por su ID)
-        lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=v[0], idioma=v[1], grupo=v[2] if len(v) > 2 else 's', solo_ocr=not solo and len(v) > 2 and v[2] == 'd')
+        # desde el 1/1/2027 los digitales se leen de nuevo todos: el programa ahora mira también negritas, subrayados, ítems, tablas y alineación
+        lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=v[0], idioma=v[1], grupo=v[2] if len(v) > 2 else 's', solo_ocr=False)
                  for i, v in seg.items() if not solo or i in solo]
         peso = lambda x: x['pags'] + 1.0                      # el reparto sale solo de la lista: igual en todas las máquinas
     if MODO == 'fichas':                                      # una página de cada texto de la lista, para revisar a ojo

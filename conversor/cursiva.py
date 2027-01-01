@@ -15,6 +15,8 @@ BORRON = 1.2                                             # suavizado de la image
 ESCALON = .3                                             # y, si es una foto chica agrandada, según el tamaño de sus escalones
 CAMBIO = 2.6                                             # lo que cuesta pasar de derecha a cursiva entre dos palabras
 ES = re.compile(r'ital|obli|kursiv|slant|cursiv|(?:^|[-,])(?:it|bi|boldit|medit|lightit|semiboldit)(?:$|[-,\d])', re.I)
+NEGRA = re.compile(r'bold|black|heavy|negrit|semibold|extrabd|demi(?!light)|(?:^|[-,_ ])(?:bd|blk|hv|sb|xbd|bdcn|blkcn|bdit|blkit|b|bi|bo|boldmt)(?:$|[-,_ \d]|cn|it|mt|ps)', re.I)
+CLARA = re.compile(r'light|regular|roman|book|normal|medium|thin', re.I)
 _NUC = re.compile(r'[^\w]')
 PALOS = re.compile(r'[bdfghijklmnpqrtuáíúñüBDEFHIJKLMNPRTUÉÍÚÑ0-9]')         # letras con un trazo derecho: «yo» no dice nada, y «SV» parece inclinada
 
@@ -26,6 +28,12 @@ def nuc(w):
 
 def es_cursiva(span):
     return bool(span['flags'] & 2 or ES.search(span['font'].split('+')[-1]))
+
+
+def es_negrita(span):
+    """Por la letra, o porque el programa la simuló repasándole el borde (rellena y con borde a la vez)."""
+    f = span['font'].split('+')[-1]
+    return bool(span['flags'] & 16 or NEGRA.search(f) and not (CLARA.search(f) and not re.search('bold|black|negrit', f, re.I)) or (span.get('char_flags') or 0) & 48 == 48)
 
 
 def energia(t):
@@ -115,22 +123,30 @@ def decidir(med, renglones, k=6.0, piso=-.08, textos=None):
 
 # ---------------------------------------------------------------- en el texto
 def de_tramos(sp):
-    """Renglón digital: [(palabra, ¿cursiva?, ())] según la letra de cada tramo."""
-    if not any(es_cursiva(s) for s in sp):
-        return [(w, False, ()) for w in ''.join(s['text'] for s in sp).split()]
-    out, w, n = [], '', 0
+    """Renglón digital: [(palabra, letra, ())] según cada tramo. Letra, sumando: 1 cursiva, 2 subrayada, 4 negrita."""
+    if not any(es_cursiva(s) or s.get('sub') or es_negrita(s) for s in sp):
+        return [(w, 0, ()) for w in ''.join(s['text'] for s in sp).split()]
+    out, w, v = [], '', []
+    cierra = lambda: out.append((w, sum(k * (sum(bool(x & k) for x in v) > len(v) / 2) for k in (1, 2, 4)), ()))
     for s in sp:
-        c = es_cursiva(s)
+        k = es_cursiva(s) + 2 * bool(s.get('sub')) + 4 * es_negrita(s)
         for x in s['text']:
             if x.isspace():
                 if w:
-                    out.append((w, n > len(w) / 2, ()))
-                w, n = '', 0
+                    if not v:
+                        v = [z for _, z in todas]
+                    cierra()
+                w, v, todas = '', [], []
             else:
+                if not w:
+                    todas = []
                 w += x
-                n += c
+                todas.append((x, k))
+                if x.isalnum():                                  # los signos no cuentan: «**2**.» es un 2 en negrita
+                    v.append(k)
     if w:
-        out.append((w, n > len(w) / 2, ()))
+        v = v or [z for _, z in todas]
+        cierra()
     return out
 
 
@@ -180,13 +196,13 @@ def en_hoja(rs, tess, hoja, altura):
                 si[a] = False
     for (i, j), c in zip(lug, si):
         q = rs[i]['l'][j]
-        rs[i]['l'][j] = (q[0], q[1], q[2], q[3] if len(q) > 3 else False, c, *q[5:])
+        rs[i]['l'][j] = (q[0], q[1], q[2], q[3] if len(q) > 3 else False, int(c) | (int(q[4]) & 2 if len(q) > 4 else 0), *q[5:])
 
 
 def de_renglon(r):
-    """[(palabra, ¿cursiva?, (número de palabra en duda,) o ())] de un renglón."""
+    """[(palabra, letra, (número de palabra en duda,) o ())] de un renglón."""
     if r.get('l'):
-        return [(p, bool(q[4]) if len(q) > 4 else False, tuple(q[5:6]) if n == 0 else ()) for q in r['l'] for n, p in enumerate(q[2].split())]
+        return [(p, int(q[4]) if len(q) > 4 else 0, tuple(q[5:6]) if n == 0 else ()) for q in r['l'] for n, p in enumerate(q[2].split())]
     return list(r.get('it') or ())
 
 
@@ -198,7 +214,7 @@ def _enteras(it):
     src = []
     for w, c, d in it:
         if src and re.search(r'\w[-¬]$', src[-1][0]) and w[:1].islower():
-            src[-1] = (src[-1][0][:-1] + w, src[-1][1] or c, src[-1][2] + d)
+            src[-1] = (src[-1][0][:-1] + w, src[-1][1] | c, src[-1][2] + d)
         else:
             src.append((w, c, d))
     return [(n, c, d) for n, c, d in ((nuc(w), c, d) for w, c, d in src) if n]
@@ -229,32 +245,71 @@ def dudas(t, it):
     return out
 
 
-def poner(t, it):
-    """El párrafo con sus cursivas entre asteriscos. «it»: las palabras como estaban en los renglones, con su letra; el texto ya
-    pasó por arreglos (guiones unidos, tildes), así que se busca a cuál corresponde cada una."""
-    if not any(c for _, c, _ in it):
-        return t
-    src, ws = _enteras(it), t.split(' ')
-    si = {i: src[j][1] for i, j in _lugar(ws, src).items()}
-    for i, w in enumerate(ws):                                   # rayas y signos sueltos: cursivos si están entre cursivas
-        if i not in si:
-            si[i] = bool(w) and si.get(i - 1, False) and any(si.get(j, False) for j in range(i + 1, min(len(ws), i + 2)))
-    out, i = [], 0
+def _envolver(ws, si, bit, limites, abre, cierra, borde):
+    """Pone «abre» y «cierra» alrededor de cada tramo de palabras con ese «bit». Un tramo se corta donde cambia alguno de los «limites»: las
+    marcas van siempre una adentro de la otra. «borde»: los signos de las puntas quedan afuera."""
+    i = 0
     while i < len(ws):
-        if not si[i] or not nuc(ws[i]):
-            out.append(ws[i])
+        if not si[i] & bit or not nuc(ws[i]):
             i += 1
             continue
         j = i
-        while j + 1 < len(ws) and si[j + 1]:
+        while j + 1 < len(ws) and si[j + 1] & bit and si[j + 1] & limites == si[i] & limites:
             j += 1
         while not nuc(ws[j]):
             j -= 1
-        x = ' '.join(ws[i:j + 1])
-        a, m, z = BORDE.match(x).groups()
-        m2 = re.match(r'^[)\]»”"’]+', z)                         # lo que se abrió adentro se cierra adentro
-        if m2 and any(c in m for c in '([«“'):
-            m, z = m + m2.group(), z[m2.end():]
-        out.append(f'{a}*{m}*{z}' if m else x)
+        if borde:
+            a, m, z = BORDE.match(' '.join(ws[i:j + 1])).groups()
+            m2 = re.match(r'^[)\]»”"’]+', z)                     # lo que se abrió adentro se cierra adentro
+            if m2 and any(c in m for c in '([«“'):
+                z = z[m2.end():]
+            if i == 0 and j == len(ws) - 1:                      # todo el párrafo: con su punto
+                z = ''
+            if m:
+                ws[i] = a + abre + ws[i][len(a):]
+                ws[j] = ws[j][:len(ws[j]) - len(z)] + cierra + z
+        else:
+            ws[i] = abre + ws[i]
+            ws[j] += cierra
         i = j + 1
-    return ' '.join(out)
+
+
+def poner(t, it, sin=0, html=False):
+    """El párrafo con sus cursivas entre asteriscos, sus negritas entre dos asteriscos y lo subrayado entre <u> y </u>. «it»: las palabras
+    como estaban en los renglones, con su letra; el texto ya pasó por arreglos (guiones unidos, tildes), así que se busca a cuál corresponde
+    cada una. «sin»: letras que no se marcan (en un título, la negrita). «html»: adentro de una etiqueta los asteriscos no valen."""
+    C, D, N, M = ('<em>', '</em>', '<strong>', '</strong>') if html else ('*', '*', '**', '**')
+    if not any(int(c) & ~sin for _, c, _ in it):
+        return t
+    src, ws = _enteras(it), t.split(' ')
+    si = {i: int(src[j][1]) & ~sin for i, j in _lugar(ws, src).items()}
+    for i, w in enumerate(ws):                                   # rayas y signos sueltos: como las palabras que tienen a los costados
+        if i not in si:
+            si[i] = si.get(i - 1, 0) & si.get(i + 1, 0) if w else 0
+    # la viñeta y los guiones del principio no llevan marca
+    _envolver(ws, si, 1, 6, C, D, True)
+    # BORDE no reconoce los asteriscos ya puestos como parte de la palabra: la negrita se pone por palabras enteras, sin los signos del final
+    i = 0
+    while i < len(ws):
+        if not si[i] & 4 or not nuc(ws[i]):
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(ws) and si[j + 1] & 4 and si[j + 1] & 2 == si[i] & 2:
+            j += 1
+        while not nuc(ws[j]):
+            j -= 1
+        a = re.match(r'^[(\[«“"¿¡‘]*', ws[i]).group()
+        z = re.search(r'[.,;:)\]»”"’…]*$', ws[j]).group()
+        m2 = re.match(r'^[)\]»”"’]+', z)
+        if m2 and any(c in ' '.join(ws[i:j + 1])[len(a):] for c in '([«“'):
+            z = z[m2.end():]
+        if j == len(ws) - 1:
+            z = ''
+        elif z[:1] == ':' or z[:1] == '.' and i <= 1:            # «**Objetivo:** …»: los dos puntos de un título van con él
+            z = z[1:]
+        ws[i] = a + N + ws[i][len(a):]
+        ws[j] = ws[j][:len(ws[j]) - len(z)] + M + z
+        i = j + 1
+    _envolver(ws, si, 2, 0, '<u>', '</u>', False)
+    return ' '.join(ws)

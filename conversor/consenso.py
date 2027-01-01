@@ -845,7 +845,15 @@ def tramos(rs):
                 act['l'].append((x0, x1, t, *k))
             else:
                 act = dict(t=t, x0=x0, y0=r['y0'], x1=x1, y1=r['y1'], c=r['c'], n=False, l=[(x0, x1, t, *k)])
-                if r.get('tam'):
-                    act['tam'] = r['tam']
+                for k_ in ('tam', 'h'):
+                    if r.get(k_):
+                        act[k_] = r[k_]
+                if r.get('tx') and t == '•':
+                    act['tx'] = r['tx']
                 out.append(act)
+    for r in out:                                                # negritas y subrayados, del pedazo
+        con = [int(q[4]) for q in r['l'] if len(q) > 4 and any(ch.isalnum() for ch in q[2])]
+        if con:
+            m = sum(1 for v in con if v & 2)
+            r['n'], r['su'] = all(v & 4 for v in con), 0 if not m else 2 if m >= len(con) - (len(con) > 6) else 1
     return out

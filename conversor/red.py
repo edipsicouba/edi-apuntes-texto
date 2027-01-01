@@ -338,6 +338,20 @@ def _volados(M, t, w, x0, s, f, a):
                 if q:
                     junto = unicodedata.normalize('NFKC', q.group(1))
         ant = ''.join(p for p, u, v, _ in w if u < m[0] - 2 and v > m[0] - 1.2 * alto)
+        if not junto and leido.isdigit() and not m[4]:           # «Castel.'», «décadasº», «objetivos1º.»: la red, al pasar por el renglón, tomó el número por otro signo
+            q = re.search(r"""(?<=[^\W\d_]|[.,;:)\]»”"])(\d{0,2})(['’´`"”º°?!])([.,;:)]?)$""", ant)
+            if q and q.group(1) == leido[:len(q.group(1))] and len(leido) == max(1, len(q.group(1)) + (1 if q.group(1) else 0)):
+                sg, antes = q.group(2), ' '.join(p for p, u, v, _ in w if v < m[0]) + ' ' + ant[:q.start()]
+                h = (m[3] - m[2]) / alto
+                if sg in 'º°':
+                    bien = seg >= .9 and otro < .1 and not re.search(r'(?<![^\W\d_])[^\W\d_]{1,2}\.?$', ant[:q.start()])
+                elif sg in '?!':
+                    bien = seg >= .97 and otro < .1 and {'?': '¿', '!': '¡'}[sg] not in antes
+                else:
+                    abiertas = antes.count('“') + antes.count('‘') - antes.count('”') - antes.count('’') if sg in '’”' else 0
+                    bien = seg >= .97 and otro < .1 and h >= (.5 if sg in '”"' else .44) and abiertas <= 0 and not (sg in '\'"' and antes.count(sg) % 2)
+                if bien:
+                    junto, ant = leido, ant[:q.start()] + q.group(3)
         if junto:
             ant = re.sub(r'[\d⁰¹²³⁴-⁹*]{1,3}([.,;:)]?)$', r'\1', ant)
         if not m[4] and re.search(r'(?:\d|\b[nN][°ºª]?|\b[nN]r?os?[.°º]?)$', ant):

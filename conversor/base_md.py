@@ -32,7 +32,7 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, notas, red, sentido, simbolos, subrayado, tablas, tercero
+from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, notas, rasgos, red, sentido, simbolos, subrayado, tablas, tercero
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
@@ -1510,6 +1510,16 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
         cursiva.en_hoja(rs, a, hoja, consenso._altura)
     except Exception:                                            # las cursivas son un agregado: si fallan, el texto queda igual
         pass
+    try:
+        rasgos.en_hoja(rs, hoja, consenso._altura)               # negritas, subrayados, viñetas y el alto de la letra
+    except Exception:
+        if DEPURA is not None:
+            raise
+    try:
+        rasgos.capitular(rs, consenso._altura)
+    except Exception:
+        if DEPURA is not None:
+            raise
     bs = consenso.en_bloques(rs)
     orde = False
     nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
@@ -2006,8 +2016,9 @@ def _seguidos(bs, ritmo):
     return out
 
 
-def parrafos(bs, cuerpo=None, ritmo=None):
-    """Junta los renglones en párrafos: [{'t', 'tit'}]. Une las palabras cortadas por el guion."""
+def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
+    """Junta los renglones en párrafos: [{'t', 'tit'}]. Une las palabras cortadas por el guion. «vista»: en un escaneo, el alto de la letra
+    del texto, medido en la imagen como el de cada renglón (rasgos.py)."""
     out = []
     cortes = [0, 0]
     if cuerpo:
@@ -2022,6 +2033,8 @@ def parrafos(bs, cuerpo=None, ritmo=None):
     justo = bool(cuerpo) and _justificado(largos)
     rotulos = collections.Counter(k for r in todos for k in [_rotulo(r['t'])] if k)
     resumen = bool(cuerpo) and sum(1 for r in todos if re.match(DE_RESUMEN, r['t'])) >= 2 and not any(re.search(r'[.)]\s' + DE_RESUMEN, r['t']) for r in todos)      # un resumen con partes, cada una en su renglón
+    grande = lambda r: r['h'] / vista if vista and r.get('h') else 1.0
+    cima = [r for r in todos if r['y0'] < min(x['y0'] for x in todos) + .6 * max(1, r['y1'] - r['y0'])] if vista else []      # el encabezado de la hoja, o su primer renglón
     for b, adentro in zip(bs, _francesa(bs)):
         izq = sorted(r['x0'] for r in b)[len(b) // 4]
         der = max(r['x1'] for r in b)
@@ -2030,6 +2043,10 @@ def parrafos(bs, cuerpo=None, ritmo=None):
         suyo = sorted((r['y0'] - a['y0']) / r['c'] for a, r in zip(b, b[1:]) if r['t'][:1].islower() and not FIN.search(a['t']) and abs(a['c'] - r['c']) < .05 * r['c'] and r['y0'] - a['y0'] > .7 * r['c']) if ritmo else []
         compas = suyo[len(suyo) // 2] if suyo else ritmo
         sueltas = bool(cuerpo) and len(b) >= 3 and all(FIN.search(x['t']) and re.match(r'^[A-ZÁÉÍÓÚÑ¿¡«“"]', x['t']) for x in b) and sum(x['x1'] > max(der, _margen(x, todos)) - 1.2 * (x['y1'] - x['y0']) for x in b[:-1]) <= .34 * (len(b) - 1)
+        if vista and len(b) >= 4 and not sueltas:                # escaneo: una lista sin viñetas, cada cosa en su renglón
+            d = [_margen(x, todos) - x['x1'] for x in b[:-1]]
+            sueltas = all(re.match(r'^[^a-záéíóúüñ]', x['t']) for x in b) and not any(re.search(r'[-,]$|\s(?:de|del|la|el|los|las|y|e|o|en|a|por|con|para|and|of|the|in)$', x['t']) for x in b[:-1]) and \
+                sum(s > _primera(r) + 1.5 * r['c'] for s, r in zip(d, b[1:])) >= .6 * (len(b) - 1)
         for i, r in enumerate(b):
             aparte = False
             nuevo = act is None or sueltas or b[i - 1].get('celda') != r.get('celda') or bool(tablas.CARACTER.search(r['t'] + b[i - 1]['t'])) or bool(re.match(rf'^[{simbolos.VINETA}]\s', r['t'])) or bool(formulas.CARACTER.fullmatch(r['t'].rstrip('.,;'))) or bool(i and formulas.CARACTER.fullmatch(b[i - 1]['t'].rstrip('.,;')) and re.match(r'[^a-záéíóúñ]', r['t'])) or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
@@ -2092,11 +2109,17 @@ def parrafos(bs, cuerpo=None, ritmo=None):
                     nuevo = aparte = True                                # un renglón subrayado entero: un título
                 elif abs(r['c'] - a['c']) > .22 * max(r['c'], a['c']) and cuerpo:
                     nuevo = True
-                elif cuerpo and r['n'] and not a['n'] and FIN.search(a['t']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']) and not (a.get('it') and int(a['it'][-1][1]) & 4):
+                elif vista and any(a is x for x in cima) and paso and r['y0'] - a['y0'] > 1.22 * paso and not a['t'].endswith('-') and (a['t'].upper() == a['t'] or re.match(r'^\d{1,4}\s|.*\s\d{1,4}$', a['t'])):
+                    nuevo = aparte = True                                # escaneo: el encabezado de la hoja
+                elif vista and paso and r['y0'] - a['y0'] > 1.45 * paso and re.match(r'^[^a-záéíóúüñ]', r['t']) and not cuelga:
+                    nuevo = aparte = True                                # escaneo: más aire que entre los renglones de un párrafo
+                elif vista and a.get('h') and r.get('h') and abs(grande(r) - grande(a)) > .17 * max(grande(r), grande(a)) and max(grande(r), grande(a)) > 1.15 and not cuelga:
+                    nuevo = aparte = True                                # escaneo: un título en letra más grande
+                elif (cuerpo or vista) and r['n'] and not a['n'] and FIN.search(a['t']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']) and not (a.get('it') and int(a['it'][-1][1]) & 4):
                     nuevo = aparte = True                                # un renglón entero en negrita después de un punto: un título
                 elif cuerpo and a['t'].endswith(':') and GUION.match(r['t']):
                     nuevo = True
-                elif not r.get('tam') and a['n'] != r['n'] and (corto or a['n'] and act['n']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']) and not (a['n'] and len(r['t'].split()) <= 3 and r.get('it') and int(r['it'][0][1]) & 4):
+                elif (not r.get('tam') or vista) and a['n'] != r['n'] and (corto or a['n'] and act['n']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']) and not (a['n'] and len(r['t'].split()) <= 3 and r.get('it') and int(r['it'][0][1]) & 4):
                     nuevo = True                                         # digital: un título en negrita y lo que sigue
                 elif not r.get('tam') and (r['y0'] - a['y0'] > 1.45 * paso and r['y0'] - a['y1'] > .45 * alto if paso else r['y0'] - a['y1'] > .9 * alto) and not (
                         re.match(r'^[a-záéíóúüñ]{2,}', r['t']) and not FIN.search(a['t'])) and not a['t'].endswith('-'):
@@ -2155,6 +2178,8 @@ def parrafos(bs, cuerpo=None, ritmo=None):
                     sigue = True
             if q['cont'] and a['fr'] and not guion and not INCISO.match(q['t']) and not re.match(rf'^[{simbolos.VINETA}\-–—]\s', q['t']):
                 sigue = True                                     # el bloque empieza adentro: viene del ítem de antes
+            if vista and paso and sigue and not guion and q['pri']['y0'] - a['ult']['y0'] > 1.4 * paso and all(any(r is x for x in cima) for r in a['rs']):
+                sigue = None                                     # el encabezado de la hoja no sigue en el texto
             if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
                 a['t'] = _unir(a['t'], q['t'], cortes)
                 a['ren'] += q['ren']
@@ -2166,14 +2191,32 @@ def parrafos(bs, cuerpo=None, ritmo=None):
         fin.append(q)
     if cuerpo:
         fin = _capitulares(_ejes(fin), cuerpo)
-    for q in fin:
+    for k, q in enumerate(fin):
         q['tit'] = 0
+        if vista and k + 1 < len(fin) and all(any(r is x for x in cima) for r in q['rs']) and re.match(r'^[a-záéíóúüñ]', fin[k + 1]['t']):
+            continue                                             # el encabezado de la hoja: lo de abajo sigue la oración de la hoja anterior
+        if vista and q['ren'] <= 3 and len(q['t']) <= 180 and q['it']:      # un título entero en negrita, aunque alguna palabra no se haya medido así
+            v = [(len(cursiva.nuc(w)), int(l) & 4) for w, l, _ in q['it']]
+            si = sum(n for n, l in v if l)
+            if si and (si > .6 * sum(n for n, _ in v) and not re.search(r'[.,;]$', q['t']) or sum(grande(r) * len(r['t']) for r in q['rs']) > 1.25 * sum(len(r['t']) for r in q['rs'])):
+                si = si > .45 * sum(n for n, _ in v)
+                q['it'] = [(w, int(l) | 4 if si else int(l) & ~4, *d) for w, l, *d in q['it']]
+                q['n'] = si
         if cuerpo and len(q['t']) <= 180 and q['ren'] <= 4 and re.search(rf'[{LET}]{{3}}', q['t']):
             if q['c'] >= 1.45 * cuerpo:
                 q['tit'] = 2
             elif q['c'] >= 1.17 * cuerpo:
                 q['tit'] = 3
             elif q['n'] and q['ren'] <= 3 and not q['t'].rstrip().endswith((',', ';')) and all(int(c) & 4 for w, c, _ in q['it'] if cursiva.nuc(w)):
+                q['tit'] = 4
+        elif vista and len(q['t']) <= 180 and q['ren'] <= 4 and re.search(rf'[{LET}]{{3}}', q['t']) and not q['t'].rstrip().endswith((',', ';')):
+            g = sum(grande(r) * len(r['t']) for r in q['rs']) / max(1, sum(len(r['t']) for r in q['rs']))
+            firme = all(r.get('h') for r in q['rs']) and len(cursiva.nuc(q['t'])) >= 4
+            if firme and g >= 1.4:
+                q['tit'] = 2
+            elif firme and g >= 1.17 and (q['n'] or g >= 1.25):
+                q['tit'] = 3
+            elif q['n'] and q['ren'] <= 3 and all(int(c) & 4 for w, c, _ in q['it'] if cursiva.nuc(w)):
                 q['tit'] = 4
     return fin, cortes
 
@@ -2665,8 +2708,14 @@ def armar(pags, castellano=True):
     cuerpo = c.most_common(1)[0][0] if c else None
     cortes, sal, ant = [0, 0], [], None
     ritmo = _ritmo([b for q in pags if q['k'] == 'd' for b in q['bs']])
+    altos = [(r['h'], len(r['t'])) for q in pags if q['k'] != 'd' for b in q['bs'] for r in b if r.get('h')]
     for q in pags:
-        ps, co = parrafos(q['bs'], cuerpo if q['k'] == 'd' else None, ritmo if q['k'] == 'd' else None)
+        vista = None
+        if q['k'] != 'd' and altos:                          # el alto de la letra del texto: el de esta hoja, o el de todo el escaneo si acá hay poco
+            v = [(r['h'], len(r['t'])) for b in q['bs'] for r in b if r.get('h')]
+            v = v if sum(n for _, n in v) > 600 else altos
+            vista = float(np.median(np.repeat([h for h, _ in v], [n for _, n in v])))
+        ps, co = parrafos(q['bs'], cuerpo if q['k'] == 'd' else None, ritmo if q['k'] == 'd' else None, vista)
         if q.get('ancho'):
             alinear(ps, q['bs'], q['ancho'])
         for x in ps if q.get('tab') else ():

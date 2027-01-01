@@ -169,6 +169,49 @@ def por_renglon(rs):
     return [r for f in filas for r in sorted(f[2], key=lambda r: r['x0'])]
 
 
+def _franja(rs, ancho, al):
+    """De dónde a dónde de la hoja hay dos renglones largos uno al lado del otro, con la calle siempre en el mismo lugar. None: no hay."""
+    if len(rs) < 12 or ancho < 12 * al:
+        return None
+    filas = []
+    for r in rs:                                                 # vienen de arriba abajo
+        c = (r['y0'] + r['y1']) / 2
+        if filas and abs(filas[-1][0] - c) < .5 * al:
+            filas[-1][1].append(r)
+        else:
+            filas.append((c, [r]))
+    calle = []
+    for c, f in filas:
+        f = sorted(f, key=lambda r: r['x0'])
+        si = len(f) == 2 and all(.28 * ancho < r['x1'] - r['x0'] < .6 * ancho and len(r['t'].split()) >= 3 for r in f) and f[1]['x0'] - f[0]['x1'] > .5 * al
+        calle.append((f[0]['x1'], f[1]['x0']) if si else None)
+    mejor = None
+    i = 0
+    while i < len(filas):
+        if not calle[i]:
+            i += 1
+            continue
+        a, d, j, n = *calle[i], i, 1
+        for k in range(i + 1, len(filas)):
+            if calle[k] and max(a, calle[k][0]) < min(d, calle[k][1]) - .4 * al:
+                a, d, j, n = max(a, calle[k][0]), min(d, calle[k][1]), k, n + 1
+            elif k - j > 2 or any(r['x0'] < a - al and r['x1'] > d + al for r in filas[k][1]):
+                break
+        if n >= 5 and (mejor is None or n > mejor[0]):
+            # el último renglón de un párrafo queda solo de su lado: también es de la franja
+            while j + 1 < len(filas) and len(filas[j + 1][1]) <= 2 and all(r['x1'] < (a + d) / 2 or r['x0'] > (a + d) / 2 for r in filas[j + 1][1]) and filas[j + 1][0] - filas[j][0] < 1.9 * (filas[j][0] - filas[i][0]) / max(1, j - i) and \
+                    any(r['x1'] - r['x0'] > .2 * ancho for r in filas[j + 1][1]):
+                j += 1
+            while i and len(filas[i - 1][1]) <= 2 and all(r['x1'] < (a + d) / 2 or r['x0'] > (a + d) / 2 for r in filas[i - 1][1]) and filas[i][0] - filas[i - 1][0] < 1.9 * (filas[j][0] - filas[i][0]) / max(1, j - i) and \
+                    any(r['x1'] - r['x0'] > .2 * ancho for r in filas[i - 1][1]):
+                i -= 1
+            mejor = (n, filas[i][0] - .4 * al, filas[j][0] + .4 * al)
+        i = j + 1
+    if not mejor or mejor[1] <= filas[0][0] and mejor[2] >= filas[-1][0]:
+        return None
+    return mejor[1:]
+
+
 def ordenar(rs, prof=0):
     """Renglones sueltos → grupos en orden de lectura. Donde hay columnas, primero la izquierda entera y después la derecha;
     los títulos y notas que cruzan toda la hoja cortan la página en franjas."""
@@ -179,6 +222,10 @@ def ordenar(rs, prof=0):
     x0, x1 = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
     c = _calle(rs, x0, x1, al) if prof < 4 else None
     if not c:
+        f = _franja(rs, x1 - x0, al) if prof < 3 else None       # dos columnas solo en una parte de la hoja: abajo hay un cuadro, por ejemplo
+        if f:
+            arriba, medio, abajo = [r for r in rs if (r['y0'] + r['y1']) / 2 < f[0]], [r for r in rs if f[0] <= (r['y0'] + r['y1']) / 2 <= f[1]], [r for r in rs if (r['y0'] + r['y1']) / 2 > f[1]]
+            return [g for p in (arriba, medio, abajo) if p for g in ordenar(p, prof + (1 if p is medio else 2))]
         return [rs]
     x, g = c
     out, izq, der = [], [], []

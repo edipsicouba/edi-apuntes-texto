@@ -288,11 +288,23 @@ def _cortar_en_rayas(p, bs, cuadros):
                     l['spans'] = out
 
 
+def texto_propio(p):
+    """¿Una hoja digital a la que nuestro programa le agregó la capa invisible de un OCR (por un gráfico, por ejemplo)? Vale el texto que se ve."""
+    vis = sum(len(s['text'].strip()) for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0 for l in b['lines'] for s in l['spans'] if not s['font'].endswith('GlyphLessFont'))
+    return vis >= 600 and clasificar.cobertura_imagen(p) < .35
+
+
 def _dict(p):
     bs = [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
     if not bs:
         return bs
     nuestra = any(s['font'].endswith('GlyphLessFont') for b in bs for l in b['lines'] for s in l['spans'])
+    if nuestra and texto_propio(p):
+        for b in bs:
+            for l in b['lines']:
+                l['spans'] = [s for s in l['spans'] if not s['font'].endswith('GlyphLessFont')]
+            b['lines'] = [l for l in b['lines'] if l['spans']]
+        bs, nuestra = [b for b in bs if b['lines']], False
     subs = [] if nuestra else _subrayas(p)
     if subs or LIGA.search(p.get_text('text', flags=FLAGS | pymupdf.TEXT_PRESERVE_LIGATURES)):
         bs = [b for b in p.get_text('rawdict', flags=FLAGS | pymupdf.TEXT_PRESERVE_LIGATURES)['blocks'] if b['type'] == 0]
@@ -1520,6 +1532,8 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
     try:
         rasgos.capitular(rs, consenso._altura)
         rayas = rasgos.dibujo(*hoja, rs) if hoja else None
+        if hoja:
+            rasgos.inicial_perdida(rs, *hoja, consenso._altura)
     except Exception:
         if DEPURA is not None:
             raise
@@ -2480,15 +2494,16 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
     pags, t0, cola, rep = [], time.time(), [], None
     for i in range(len(d)):
         p = d[i]
+        nue = nuestra and not texto_propio(p)                    # «nue»: un escaneo que ya pasó por nuestro programa
         try:
-            bs = _doble(bloques(p, nuestra))
+            bs = _doble(bloques(p, nue))
         except Exception:
             bs = []
         tx = ' '.join(r['t'] for b in bs for r in b)
         ws = PALABRA.findall(tx)
-        vis = clasificar.texto_visible(p) if not nuestra else 0
+        vis = clasificar.texto_visible(p) if not nue else 0
         img = clasificar.cobertura_imagen(p)
-        k = 's' if (nuestra or (img > .6 and vis < 200) or vis and clasificar.ocr_a_la_vista(p)) else 'd'
+        k = 's' if (nue or (img > .6 and vis < 200) or vis and clasificar.ocr_a_la_vista(p)) else 'd'
         q = dict(k=k, bs=bs, alto=p.rect.height, ancho=p.rect.width, n=len(ws))
         leer = False
         if len(ws) < MINIMO:
@@ -2513,10 +2528,10 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
                 q['falla'] = 'tablas ' + type(e).__name__
             if base is not None and (tabs or movida or any(l.get('celda') for x in base for l in x['lines'])):
                 q['tab'] = tabs
-                bs = _doble(bloques(p, nuestra, bs=base))
+                bs = _doble(bloques(p, nue, bs=base))
             else:
                 base = None
-            q['bs'], q['orde'] = (bs, True) if movida else en_orden(p, nuestra, bs, base=base)
+            q['bs'], q['orde'] = (bs, True) if movida else en_orden(p, nue, bs, base=base)
             nos = len(SIN_SIGNO.findall(tx))
             q['bs'] = _pie_abajo(q['bs'], p.rect.height)
             if nos > max(12, .03 * len(tx)) or '\ufffd' * 4 in tx or nos > .1 * len(tx.replace(' ', '')):
@@ -2536,8 +2551,8 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
                 if cajas:
                     base, tabs = _con_tablas(p, _dict_sin(p, cajas, ocultas), rep or frozenset())
                     base, movida = cajas_.acomodar(p, base, _cajas(p))
-                    q['tab'], bs = tabs, _doble(bloques(p, nuestra, bs=base))
-                    q['bs'], q['orde'] = (bs, True) if movida else en_orden(p, nuestra, bs, cajas, ocultas, base=base)
+                    q['tab'], bs = tabs, _doble(bloques(p, nue, bs=base))
+                    q['bs'], q['orde'] = (bs, True) if movida else en_orden(p, nue, bs, cajas, ocultas, base=base)
                     q['form'] = leidas
                     ws = PALABRA.findall(formulas.CARACTER.sub(' ', ' '.join(r['t'] for b in q['bs'] for r in b)))
                     q['n'] = len(ws)

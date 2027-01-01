@@ -467,6 +467,81 @@ def vinetas(rs, b, k, altura):
     return out
 
 
+def inicial_perdida(rs, g, k, altura):
+    """La letra enorme con que empieza un capítulo, si la red no la vio («abitualmente la interconsulta…»): está a la izquierda de los primeros
+    renglones, que le dejan el lugar. Se recorta, se achica al tamaño de una letra común y se lee sola. Cambia el renglón y devuelve la letra."""
+    import cv2
+
+    from . import base_md, red
+    if len(rs) < 4 or not red.hay():
+        return None
+    zs = [max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs]
+    z = float(np.median(np.repeat(zs, [len(r['t']) for r in rs])))
+    y = [altura(r['eje'], r['x0']) for r in rs]
+    hechas = None
+    for i, r in enumerate(rs):
+        if not r['l'] or not re.match(r'^[A-ZÁÉÍÓÚÑa-záéíóúñ]', r['t']) or len(r['t']) < 18:
+            continue
+        abajo = sorted((j for j in range(len(rs)) if j != i and 0 < y[j] - y[i] < 7 * 1.7 * z and min(rs[j]['x1'], r['x1']) - max(rs[j]['x0'], r['x0']) > .5 * (r['x1'] - r['x0'])), key=lambda j: y[j])
+        n, xl, ult = 1, None, i
+        for j in abajo:
+            if abs(rs[j]['x0'] - r['x0']) < .7 * z:
+                n, ult = n + 1, j
+            elif rs[j]['x0'] < r['x0'] - 1.1 * z:
+                xl = rs[j]['x0']
+                break
+            else:
+                break
+        if xl is None or n > 6 or y[ult] - y[i] < .6 * z or not 1.1 * z < r['x0'] - xl < 7.5 * z:
+            continue
+        if any(s is not r and s['x1'] > xl - z and s['x0'] < r['x0'] - .5 * z and y[i] - z < altura(s['eje'], s['x0']) < y[ult] + .5 * z for s in rs):
+            continue                                             # ahí ya se leyó algo
+        if any(0 < y[i] - y[j] < 1.6 * z and abs(rs[j]['x0'] - r['x0']) < .7 * z for j in range(len(rs)) if j != i):
+            continue                                             # no es el primero de los que dejan lugar
+        X0, X1, Y0, Y1 = int((xl - .7 * z) * k), int((r['x0'] + .15 * z) * k), int((y[i] - 1.5 * z) * k), int((y[ult] + .95 * z) * k)
+        X0, Y0 = max(0, X0), max(0, Y0)
+        v = g[Y0:Y1, X0:X1]
+        if v.size < 100:
+            continue
+        um, _ = cv2.threshold(v, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        t = (v < min(um, 170)).astype(np.uint8)
+        t = cv2.morphologyEx(t, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        m, lab, st, _ = cv2.connectedComponentsWithStats(t, connectivity=8)
+        if m < 2:
+            continue
+        o = 1 + int(np.argmax([s[4] for s in st[1:]]))
+        x0, y0, w, h, s = (int(a) for a in st[o])
+        if h < 1.45 * z * k or w < .25 * z * k or w > 1.7 * h or x0 + w >= v.shape[1] or s < .6 * t.sum():
+            continue
+        alto = red.ALTO / (red.SUBE + red.BAJA)
+        q = np.where(lab == o, v, int(np.percentile(v, 95)))[y0:y0 + h, x0:x0 + w].astype(np.uint8)
+        q = cv2.resize(q, (max(3, round(w * alto / h)), round(alto)), interpolation=cv2.INTER_AREA)
+        hueco, tira = int(.9 * alto), np.full((red.ALTO, 4 * int(.9 * alto) + 3 * q.shape[1]), int(np.percentile(v, 95)), np.uint8)
+        yb = int(round(red.SUBE * alto)) - q.shape[0] + 1
+        for c_ in range(3):
+            x = hueco * (c_ + 1) + q.shape[1] * c_
+            tira[max(0, yb):max(0, yb) + q.shape[0], x:x + q.shape[1]] = q
+        leido = ''.join(ch for w_ in red.modelo().leer(tira) for ch in w_[0] if ch.isalpha())
+        letra_ = next((ch for ch in leido.upper() if leido.upper().count(ch) >= 2), None)
+        if not letra_ or not re.match(r'[A-ZÁÉÍÓÚÑÀÈÉÇ]', letra_):
+            continue
+        a = r['l'][0]
+        pal = re.match(r'^[^\W\d_]*', a[2]).group()
+        conoce = base_md.palabras().conocida
+        sola = letra_ in 'AOYEÀÉ' and len(pal) > 1 and conoce(pal.lower()) and not conoce((letra_ + pal).lower())      # «A partir de…»
+        if sola:
+            r['l'].insert(0, (x0 / k + X0 / k, a[0], letra_, *a[3:]))
+        else:
+            r['l'][0] = (a[0], a[1], letra_ + a[2], *a[3:])
+        r['t'] = letra_ + (' ' if sola else '') + r['t']
+        for s in rs:                                             # los renglones que la rodean empiezan en el margen, como los demás
+            if abs(s['x0'] - r['x0']) < .7 * z and y[i] - .5 * z < altura(s['eje'], s['x0']) < y[ult] + .5 * z and s is not r:
+                s['x0'] = xl
+        r['x0'] = xl
+        hechas = letra_
+    return hechas
+
+
 def capitular(rs, altura):
     """La primera letra de un capítulo, muy grande y leída aparte: «P» «ara situarnos…». Vuelve a su palabra."""
     zs = [max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs]

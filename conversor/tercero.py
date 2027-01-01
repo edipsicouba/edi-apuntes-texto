@@ -113,7 +113,7 @@ def _con_tilde(t, cs, X):
     return a + (X._forma(c, b) if b else c) + z
 
 
-PARES = {(a, b) for a, b in CONF} | {(b, a) for a, b in CONF} | {('b', 'h'), ('h', 'b'), ('j', 'l'), ('l', 'j'), ('1', 'l'), ('l', '1'), ('c', 'o'), ('o', 'c'), ('ii', 'u'), ('u', 'ii'), ('ll', 'h'), ('h', 'll'), ('fi', 'h'), ('tt', 'n'), ('s', 'e'), ('e', 's')}
+PARES = {(a, b) for a, b in CONF} | {(b, a) for a, b in CONF} | {('b', 'h'), ('h', 'b'), ('j', 'l'), ('l', 'j'), ('1', 'l'), ('l', '1'), ('c', 'o'), ('o', 'c'), ('ii', 'u'), ('u', 'ii'), ('n', 'm'), ('m', 'n'), ('ll', 'h'), ('h', 'll'), ('fi', 'h'), ('tt', 'n'), ('s', 'e'), ('e', 's')}
 
 
 def confundible(x, y):
@@ -184,17 +184,64 @@ def _partes(g, k, yc, al, x0, x1, ps):
     return [(x0 + bordes[2 * n] / k, x0 + bordes[2 * n + 1] / k) for n in range(len(ps))]
 
 
+# «(1918b)», la segunda obra de ese año: los lectores nuevos leen «19186». Con qué se puede confundir cada letra.
+FECHA = re.compile(r'(?:1[6-9]|20)\d\d[a-k]')
+DIBUJO = dict(a='a4eo0', b='b6h8', c='ceo0', d='d4ao0', e='ec6o', f='ft1', g='g9q8', h='hb6', i='i1lj', j='ji1y', k='kh')
+
+
 def _casa(v, w, antes, sigue, t):
     """¿Esta lectura es la palabra? 1: sí; .7: sí, pero el recorte trae una punta de la de al lado o un paréntesis leído como «1»."""
     if v == w:
         return 1.0
-    i = v.find(w) if len(w) > 1 else -1
+    if FECHA.fullmatch(w) and len(v) >= 5 and v[:4] == w[:4] and v[4] in DIBUJO[w[4]] and (len(v) == 5 or v[5:] in ('1', 'l', 'i', 'j')):
+        return 1.0
+    i = v.find(w) if len(w) > 1 or w.isdigit() else -1
     if i < 0:
         return 0.0
     a, z = v[:i], v[i + len(w):]
     ok = (not a or len(a) <= 3 and (antes.endswith(a) or t[:1] in '([«“"¿¡' and a in ('1', 'l', 'i', 'c', 't', 'f', '11', '6', 'k', 'cc'))) and \
-         (not z or len(z) <= 4 and (sigue.startswith(z) or t[-1:] in ')]»”"?!' and z in ('1', 'l', 'i', 'j', 't', 'ii', '11', 'll', 'y', '7', 'p')))
+         (not z or len(z) <= 4 and (sigue.startswith(z) or t[-1:] in '.,;:' and len(w) > 3 and z in ('1', 'l', 'i', 'j') or t[-1:] in ')]»”"?!' and z in ('1', 'l', 'i', 'j', 't', 'ii', '11', 'll', 'y', '7', 'p')))
     return .7 if ok else 0.0
+
+
+AJENAS = re.compile('[àâäæçèêëîïôöœøùûÿåã]', re.I)          # letras que el castellano no tiene
+ELISION = re.compile(r"^(?:[dlcjmnst]|qu)['’](?=.{3})", re.I)       # «d'architecture»
+
+
+def con_acentos(t, base, vio):
+    """«Barres» → «Barrès», «Joél» → «Joël»: los acentos de otros idiomas, si los vieron la red y por lo menos otro lector.
+    Tesseract, que lee con el modelo de castellano, casi nunca los pone."""
+    a, c, z = BORDES.match(t).groups()
+    if len(c) < 3 or ' ' in c:
+        return t
+    de_base = [y for x in base for y in [BORDES.match(x).group(2)] if nuc(y) == nuc(c)]
+    f = collections.Counter(y.lower() for y in de_base + [BORDES.match(x).group(2) for x in vio] if nuc(y) == nuc(c))
+    v = [(n, y) for y, n in f.items() if n >= 2 and AJENAS.search(y) and any(y == x.lower() for x in de_base)]
+    if not v or max(v)[1] == c.lower() or len(max(v)[1]) != len(c):
+        return t
+    return a + ''.join(q.upper() if p.isupper() else q for p, q in zip(c, max(v)[1])) + z
+
+
+def usada_afuera(w, V):
+    """¿Es una palabra de las que se usan mucho en otro idioma?"""
+    w = ELISION.sub('', w.lower())
+    return len(w) >= 5 and V.P.z.get(w, 'es') != 'es'
+
+
+def la_que_existe(t, base, vio, V):
+    """De todo lo que vieron los lectores existe una sola, y las demás se dibujan casi igual: «Wohnen», leída «Wobnen»."""
+    c = BORDES.match(t).group(2)
+    if len(c) < 5 or ' ' in c or V.existe(c) == 1 or not V.X:
+        return None
+    ok = {}
+    for x in base:
+        y = BORDES.match(x).group(2)
+        if len(y) >= 5 and re.fullmatch(r"[^\W\d_]+(?:['’][^\W\d_]+)?", y) and V.existe(y) == 1 and (V.X.z.get(y.lower(), 0) >= 2.6 or usada_afuera(y, V)):
+            ok.setdefault(nuc(y), y)
+    if len(ok) != 1:
+        return None
+    s, y = next(iter(ok.items()))
+    return con_signos(t, y, {}) if all(nuc(v) == s or confundible(nuc(v), s) for v in list(base) + list(vio) if len(nuc(v)) > 2) else None
 
 
 VARIANTES = ((.18, .72, True), (.1, .95, False), (0.0, .72, False), (.35, .85, False))      # margen, alto, desenfocada
@@ -285,12 +332,12 @@ def revisar(rs, g, k, V, altura, X, completa=False):
         if como['resto']:                                        # el final de una palabra cortada vale con lo que quedó arriba
             existe = V.conocida(como['resto'] + c)
         else:
-            existe = V.existe(c) == 1 and V.X and V.X.z.get(c.lower(), 0) >= 2.8
+            existe = V.existe(c) == 1 and V.X and (V.X.z.get(c.lower(), 0) >= 2.8 or usada_afuera(c, V))
         if not existe or len(s1) < 2:
             return False
         usada = lambda w: V.X.z.get(w.lower(), 0) if V.X else 0  # «desco» está en algún diccionario, pero nadie la usa
         rotas = sum(1 for v in vio for u in [BORDES.match(v).group(2)] if nuc(u) != s1 and confundible(nuc(u), s1) and
-                    (V.existe(u) < 1 or usada(c) - usada(u) >= 2))
+                    (V.existe(u) < 1 or usada(c) - usada(u) >= 2 and not usada_afuera(u, V)))
         return rotas + n >= len(vio)
     for i, ((r, j), vio) in enumerate(zip(casos, vistas)):
         x0, x1, t, marca, como = r['l'][j]
@@ -304,21 +351,34 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             if q and nuc(q) != nuc(t) and m > n and V.existe(BORDES.match(q).group(2)) == 1:
                 t, n = q, m
                 como['cambio'] = True
+        if n < 2 and not como['sigue'] and not como['resto']:
+            u = la_que_existe(t, base, [v for v, _ in vio], V)
+            if u:
+                t, n = u, sum(nuc(v) == nuc(u) for v, _ in vio)
+                como['cambio'] = True
+        u = con_acentos(t, base, [v for v, _ in vio])
+        if u != t:
+            t = u
+            como['cambio'] = True
         if n >= 2 and not como['sigue'] and not como['resto']:
-            u = otra_mas_usada(BORDES.match(t).group(2), V)
+            propio = BORDES.match(t).group(2)
+            u = otra_mas_usada(propio, V)
+            if not u and como['cast'] and len(propio) >= 7 and propio[1:].islower() and (propio.islower() or como['empieza']) and V.existe(propio) < 1:
+                u = (comun(propio, V, 3.6, .6) or (None,))[0]    # «parricipar», y todos lo ven igual
+                como['comun'] = bool(u)
             if u:
                 t = con_signos(t, u, {})
                 como['cambio'] = True
         dic = n < 2 and diccionario(t, como, [v for v, _ in vio], n)
         r['l'][j] = (x0, x1, t, n < 2 and not dic, como)
-        como['n'], como['dic'] = n, dic
+        como['n'], como['dic'], como['vio'] = n, dic, [v for v, _ in vio]
         if n < 2 and not dic:
             faltan.append((i, base, [v for v, _ in vio]))
         else:
             cuenta[4 if dic else min(3, n)] += 1
             cat = 14 if dic else 10 + min(3, n)
-            if not az.randrange(MUESTRA[cat]):
-                guardar(r, j, cat, base, [v for v, _ in vio], listo=True)
+            if como.get('comun') or not az.randrange(MUESTRA[cat]):
+                guardar(r, j, 15 if como.get('comun') else cat, base, [v for v, _ in vio], listo=True)
     mirar = faltan[:MUCHAS]
     if mirar:                                                    # otra vez, con otros recortes
         otras, de = [], []
@@ -347,19 +407,53 @@ def revisar(rs, g, k, V, altura, X, completa=False):
         lect = [[q, sum(formas[q].values()), formas[q].most_common(1)[0][0]] for q in orden[:5]]
         como['todas'] = todas
         listo, mejor = None, t
-        if len(todas) > 6:
+        signo = collections.Counter(v for v in todas if re.fullmatch(r'[#&%$@§=+<>]', v)).most_common(1)
+        if signo and signo[0][1] >= .8 * len(todas) and signo[0][0] in base and len(nuc(t)) < 2:
+            listo = signo[0][0]                                  # «(célula # 3)»: Tesseract leyó «4»
+        elif len(todas) > 6:
             d = descifrar(t, como, todas, V, X, antes_de(r, j), ''.join(nuc(q[2]) for q in r['l'][j + 1:j + 5]))
             q = orden[0] if orden else ''
-            if q and q != nuc(t) and sum(formas[q].values()) >= 11 and (q.isdigit() and re.search(r'\d', t) and BORDES.match(t).group(2).isalnum() or ROMANO.fullmatch(q) and ROMANO.fullmatch(nuc(t))):
+            m = sum(formas[q].values()) if q else 0
+            de_base, propio = {nuc(x) for x in base}, BORDES.match(t).group(2)
+            numero = q.isdigit() and re.search(r'\d', t) and propio.isalnum() and not FECHA.fullmatch(nuc(t))
+            if q and q != nuc(t) and m >= 11 and (numero or ROMANO.fullmatch(q) and ROMANO.fullmatch(nuc(t))):
                 listo = con_signos(t, q if q.isdigit() else q.upper(), formas)      # «XII,» y trece de quince leen «XIII»; «19983» y todos leen «1983»
+            elif q and q != nuc(t) and numero and m >= 8 and q in de_base:
+                mejor = con_signos(t, q, formas)
+            elif d and d[0][1:].islower() and V.existe(d[0]) < 1 and (d[0].islower() or como['empieza']) and comun(d[0], V):
+                # todos leyeron una palabra que no existe, a una letra borrosa de una muy usada: «parricipar». Quince lecturas del mismo borrón no valen más que una
+                f, z, k = comun(d[0], V)
+                if z >= 3.6 and len(f) >= 7 or nuc(f) == nuc(t) and z >= 3.2 or nuc(f) in de_base:
+                    listo = con_signos(t, f, formas)
+                else:
+                    mejor = con_signos(t, f, formas)
             elif d:
                 nueva = t if nuc(d[0]) == nuc(t) else con_signos(t, d[0], formas)
-                if d[1] >= 3:
+                s1 = nuc(d[0])
+                vista = s1 in de_base or sum(formas[s1].values()) >= 2
+                leida = BORDES.match(formas[q].most_common(1)[0][0]).group(2) if q else ''
+                if d[1] >= 3 and not vista and q in de_base and m >= 9 and not (V.existe(leida) < 1 and V.X.z.get(d[0].lower(), 0) >= 3.2):
+                    mejor = con_signos(t, next(y for x in base for y in [BORDES.match(x).group(2)] if nuc(y) == q), formas)   # «uránico»: lo leyeron todos, y el diccionario decía «tiránico»
+                elif d[1] >= 3:
                     listo = nueva
                 elif d[1] >= .5:
                     mejor = nueva                                # no alcanza para darla por buena, pero es la más probable
             elif c >= SEGURAS or compuesta(t, todas, V):
                 listo = t
+            unanime = de_base == {nuc(t)} and len(base) >= 2     # Tesseract y la red vieron lo mismo
+            if listo is None and unanime and c >= 5 and len(propio) > 2 and V.existe(propio) == 1 and (V.X.z.get(propio.lower(), 0) >= 2.6 or usada_afuera(propio, V)):
+                listo = t
+            raro = bool(re.search(r'[a-záéíóúñ][A-ZÁÉÍÓÚÑ]{2}|[A-ZÁÉÍÓÚÑ]{2}[a-záéíóúñ][A-ZÁÉÍÓÚÑ]', propio))
+            if listo is None and q and len(q) >= 4 and q != nuc(t) and q in de_base and m >= 10 and not propio.isupper() and propio.isalpha() and (
+                    sum(n for x, n in formas[q].items() if BORDES.match(x).group(2).isupper()) >= .8 * m):
+                listo = con_signos(t, q.upper() if q.isalpha() else propio, formas)      # «Fasta» en la bibliografía: «FASLA», en versalitas
+            if listo is None and q and len(q) >= 3 and q != nuc(t) and mejor is t and q.isalpha() and V.existe(propio) < 1 and ' ' not in propio and (raro or not unanime):
+                # un apellido o una palabra rara: vale lo que leyeron casi todos. «MaRrcELLI», en versalitas, es «MARCELLI»
+                leida = BORDES.match(formas[q].most_common(1)[0][0]).group(2)
+                if m >= 12 and (q in de_base or raro and _costo(q, nuc(t)) <= 1.2):
+                    listo = con_signos(t, leida, formas)
+                elif m >= 8 and (q in de_base or _costo(q, nuc(t)) <= (1.2 if raro else .6)):
+                    mejor = con_signos(t, leida, formas)
         if listo is not None and nuc(listo) != nuc(t) or listo is None and nuc(mejor) != nuc(t):
             como['cambio'] = True
         if listo is not None:
@@ -372,11 +466,67 @@ def revisar(rs, g, k, V, altura, X, completa=False):
         t = mejor
         r['l'][j] = (x0, x1, t, True, como)
         guardar(r, j, min(1, n), list(dict.fromkeys(base)), vio, lect, c)
-    for r in {id(r): r for r, _ in casos}.values():
-        r['t'] = ' '.join(q[2] for q in r['l'])
+    cortadas(rs, V, cuenta, sin)
+    for r in rs:                                                 # «interno-extemo»: cada parte por separado
+        for j, q in enumerate(r['l']):
+            if '-' in q[2] and 'cs' in q[4] and len(q[2]) > 9:
+                t = re.sub(r'(?<![^\W\d_])[^\W\d_]{5,}(?![^\W\d_])', lambda m: otra_mas_usada(m.group(), V) or m.group(), q[2])
+                if t != q[2]:
+                    r['l'][j] = (q[0], q[1], t) + tuple(q[3:])
     for r in rs:
         r['t'] = ' '.join(q[2] for q in r['l'])
     return cuenta, sin
+
+
+def cortadas(rs, V, cuenta, sin):
+    """«llamati-» y «vas.»: cada pedazo no dice nada, pero la palabra entera existe o no. Si hay una sola manera de que exista con lo que
+    vieron los lectores, es esa."""
+    if not V.X:
+        return
+    vale = lambda w: V.conocida(w) and (V.X.es(w.lower()) or V.X.z.get(w.lower(), 0) >= 2.6 or usada_afuera(w, V))
+
+    def formas(q):
+        como, v = q[4], collections.Counter()
+        for x in [q[2]] + [x for x, _, _ in como['cs'] if x] + list(como.get('todas') or como.get('vio') or ()):
+            y = BORDES.match(x).group(2)
+            if y.isalpha():
+                v[y] += 1
+        return v
+
+    for r, r2 in zip(rs, rs[1:]):
+        if not r['l'] or not r2['l']:
+            continue
+        A, B = r['l'][-1], r2['l'][0]
+        if 'cs' not in A[4] or 'cs' not in B[4] or not A[4]['sigue'] or not B[4].get('resto') or not (A[3] or B[3]):
+            continue
+        a, b = BORDES.match(A[2]).groups(), BORDES.match(B[2]).groups()
+        if not a[1].isalpha() or not b[1].isalpha() or len(a[1] + b[1]) < 5:
+            continue
+        if vale(a[1] + b[1]):
+            va, vb, segura = a[1], b[1], V.X.z.get((a[1] + b[1]).lower(), 0) >= 2.6
+        else:
+            hay = {}
+            for x, n in formas(A).items():
+                for y, m in formas(B).items():
+                    if vale(x + y) and _costo(nuc(x), nuc(a[1])) <= 2 and _costo(nuc(y), nuc(b[1])) <= 2:
+                        k = nuc(x + y)
+                        if k not in hay or n + m > hay[k][0]:
+                            hay[k] = (n + m, x, y)
+            if not hay:
+                continue
+            _, va, vb = max(hay.values())
+            segura = len(hay) == 1 and V.X.z.get((va + vb).lower(), 0) >= 3
+        for fila, i, q, v, p in ((r, len(r['l']) - 1, A, va, a), (r2, 0, B, vb, b)):
+            como = q[4]
+            if v != p[1]:
+                como['cambio'] = True
+            duda = q[3] and not segura
+            fila['l'][i] = (q[0], q[1], p[0] + v + p[2], duda, como)
+            if q[3] and segura and 'duda' in como:
+                u = sin[como['duda']]
+                cuenta[min(1, u['n'])] -= 1
+                cuenta[5] += 1
+                u['listo'], u['n'] = True, 15
 
 
 # ---------- descifrar una palabra con todas sus lecturas ----------
@@ -475,6 +625,23 @@ def _vecinas(v, X, V=None):
                 if i < n and w[:i] + w[i + 1:] in X.esq:
                     out.add(w[:i] + w[i + 1:])
     return out
+
+
+def comun(w, V, minimo=3.2, tope=.65):
+    """La palabra de todos los días que se escribe como «w» cambiando una sola letra de las que se dibujan parecido: «parricipar» →
+    (participar, cuánto se usa, lo que cuesta el cambio). Si hay dos posibles, ninguna."""
+    s, X = nuc(w), V.X
+    if not X or len(s) < 6 or not s.isalpha():
+        return None
+    v = []
+    for c in _vecinas(s, X, None):
+        k, z = _costo(s, c), X.z.get(X.esq.get(c, ''), 0)
+        if c != s and 0 < k <= tope and z >= minimo - 1.5:
+            v.append((z - 2 * k, c, z, k))
+    v.sort(reverse=True)
+    if not v or v[0][2] < minimo or len(v) > 1 and v[0][0] - v[1][0] < 1:
+        return None
+    return X._forma(w, X.esq[v[0][1]]), v[0][2], v[0][3]
 
 
 PARAMS = dict(peso=.3, base=1.8, letras=1.6, uso=1.0, vecinas=.5, rara=.8, otra=2.6, borde=.9)      # ajustados con páginas conocidas: con 3 de ventaja, 2 mal de cada 100

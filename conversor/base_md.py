@@ -18,6 +18,7 @@ import difflib
 import gzip
 import io
 import json
+import multiprocessing
 import os
 import re
 import shutil
@@ -685,7 +686,40 @@ def formulas_digitales(p, trazos=(), rayas=(), mate=True):
     return cajas, leidas, ocultas
 
 
+_LIBC = None
+
+
+def respirar():
+    """Antes de cada hoja: devuelve la memoria que ya no se usa y, si a la máquina le queda poca, espera a que los otros procesos
+    terminen la suya. El 1/1 una máquina se quedó sin memoria y se perdió todo lo que había leído."""
+    global _LIBC
+    try:
+        if _LIBC is None:
+            import ctypes
+            _LIBC = ctypes.CDLL('libc.so.6')
+        _LIBC.malloc_trim(0)
+        for _ in range(10):
+            with open('/proc/meminfo') as f:
+                libre = next(int(x.split()[1]) for x in f if x.startswith('MemAvailable'))
+            if libre > 1_500_000:
+                return
+            time.sleep(3 + 3 * (os.getpid() % 7) / 7)
+    except Exception:
+        pass
+
+
+# Cuatro procesos, y cada libro grande con cuatro hojas a la vez, eran dieciséis hojas abiertas: la máquina se quedaba sin memoria.
+# Entre todos los procesos se leen, como mucho, estas hojas a la vez (el semáforo se crea antes de que se dividan).
+PUESTOS = multiprocessing.Semaphore((os.cpu_count() or 2) + 1)
+
+
 def por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
+    with PUESTOS:
+        respirar()
+        return _por_consenso(p, tmp, idioma, capa, mate)
+
+
+def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
     """Lee la página de nuevo y se queda con lo que coincide con la capa que ya traía. Si algo no cierra, la lee otra vez con
     otro modelo o a otro tamaño (hasta tres). Devuelve dict(bs, dud, arr, buenas, lecturas, orde) o None."""
     import cv2
@@ -935,6 +969,23 @@ def sacar_bordes(bs, alto, repetidos):
     return [b for b in out if b], numero
 
 
+def _corte_a_proposito(b, i, der, ancho):
+    """¿El renglón de antes se cortó a propósito? Si la primera palabra de este entraba en lo que sobró, no es un párrafo que sigue:
+    es una lista sin viñetas, una dirección, un verso. Un texto angosto al lado de un dibujo no cuenta: ahí el margen es otro."""
+    a, r = b[i - 1], b[i]
+    w = r['t'].split(' ')[0]
+    entra = (r['x1'] - r['x0']) * (len(w) + 1) / max(1, len(r['t']))
+    hueco = der - a['x1']
+    if hueco < entra + .1 * ancho or a['t'].endswith('-') or len(r['t']) < 2 or r['y0'] < a['y0'] + .5 * (a['y1'] - a['y0']):   # o es el mismo renglón, muy separado
+        return False
+    cerca = [x['x1'] for x in (b[i - 2:i - 1] if i > 1 else []) + [r]]
+    if any(abs(a['x1'] - x) < .025 * ancho for x in cerca):
+        return False
+    if re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"]', r['t']):
+        return not re.search(r'(?:^|\s)(?:[A-ZÁÉÍÓÚÑ]\.|de|del|la|el|los|las|y|e|o|en|a|por|con|para|que|se|al|un|una)$', a['t'])
+    return not re.search(r'[,;]$', a['t']) and hueco > entra + .2 * ancho and not re.search(r'(?:^|\s)(?:de|del|la|el|los|las|y|e|o|en|a|por|con|para|que|se|al|un|una|su|sus|no|es)$', a['t'])
+
+
 def parrafos(bs, cuerpo=None):
     """Junta los renglones en párrafos: [{'t', 'tit'}]. Une las palabras cortadas por el guion."""
     out = []
@@ -947,6 +998,7 @@ def parrafos(bs, cuerpo=None):
         ancho = max(1, der - izq)
         act = None
         for i, r in enumerate(b):
+            aparte = False
             nuevo = act is None or bool(re.match(rf'^[{simbolos.VINETA}]\s', r['t'])) or bool(formulas.CARACTER.fullmatch(r['t'].rstrip('.,;'))) or bool(i and formulas.CARACTER.fullmatch(b[i - 1]['t'].rstrip('.,;')) and re.match(r'[^a-záéíóúñ]', r['t'])) or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
             if act is not None and not nuevo and _sigue_inciso(act['t'], r['t']) and not b[i - 1]['t'].endswith('-'):
                 nuevo = True
@@ -968,8 +1020,10 @@ def parrafos(bs, cuerpo=None):
                     nuevo = True                                         # la letra se achica: empiezan las notas
                 elif re.match(rf'^(?:[{simbolos.VINETA}\-–—]\s|\d{{1,2}}[.)]\s|[a-z][.)]\s)', r['t']) and (corto or FIN.search(a['t'])):
                     nuevo = True
+                elif r.get('tam') and _corte_a_proposito(b, i, der, ancho):
+                    nuevo = aparte = True
             if nuevo:
-                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'), it=cursiva.de_renglon(r),
+                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'), it=cursiva.de_renglon(r), sep=aparte,
                            mar=isinstance(r.get('b'), tuple) and r['b'][1:2] == (red.MARGEN,))
                 out.append(act)
             else:
@@ -984,7 +1038,7 @@ def parrafos(bs, cuerpo=None):
     fin = []
     for q in out:
         q['c'] /= max(1, q['l'])
-        if fin:
+        if fin and not q['sep']:
             a = fin[-1]
             sigue = re.match(rf'^[{notas.CIFRA}]{{0,3}}\s*[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t']) and not INCISO.match(q['t'])
             guion = re.search(rf'[{LET}]-$', a['t']) and re.match(r'^[a-záéíóúüñ]', q['t'])
@@ -1207,7 +1261,7 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
         ws = PALABRA.findall(tx)
         vis = clasificar.texto_visible(p) if not nuestra else 0
         img = clasificar.cobertura_imagen(p)
-        k = 's' if (nuestra or (img > .6 and vis < 200)) else 'd'
+        k = 's' if (nuestra or (img > .6 and vis < 200) or vis and clasificar.ocr_a_la_vista(p)) else 'd'
         q = dict(k=k, bs=bs, alto=p.rect.height, n=len(ws))
         leer = False
         if len(ws) < MINIMO:
@@ -1529,6 +1583,8 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     tipo, id_ = item['tipo'], item['id']
     if tipo in ('Video', 'Audio'):
         raise ValueError('no es un texto')
+    if item.get('solo_ocr') and tipo != 'PDF':
+        raise ValueError('igual')
     ruta = os.path.join(tmp, 'archivo')
     if tipo in ('Google Doc', 'Google Sheets'):
         cual = ('document', 'docx') if tipo == 'Google Doc' else ('spreadsheets', 'xlsx')
@@ -1539,6 +1595,9 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
         raise IOError('no se pudo bajar: ' + buzon.motivo)
     with open(ruta, 'rb') as f:
         magia = f.read(8)
+    if item.get('solo_ocr'):                                  # de los digitales, solo los que por dentro son un escaneo
+        if b'%PDF' not in magia[:8] or not clasificar.con_ocr_a_la_vista(ruta):
+            raise ValueError('igual')
     idioma = item.get('idioma') or ('fra' if item['usos'][0].get('clave') == 'PS-839' else 'spa')
     clase, pdf = None, None
     if magia[:5] == b'%PDF-' or magia.lstrip()[:4] == b'%PDF':
@@ -1709,6 +1768,9 @@ def uno(args):
     return item['id'], md, fila
 
 
+CADA_TANTO = 30 * 60                                     # segundos: cada cuánto se manda lo que haya
+
+
 class Paquete:
     def __init__(self, parte):
         self.parte, self.n, self.enviados = parte, 0, 0
@@ -1721,7 +1783,7 @@ class Paquete:
         self.vaciar()
 
     def vaciar(self):
-        self.md, self.filas, self.bytes = [], [], 0
+        self.md, self.filas, self.bytes, self.desde = [], [], 0, time.time()
 
     def sumar(self, id_, md, fila):
         fi = fila.pop('ficha', None)
@@ -1736,6 +1798,11 @@ class Paquete:
             self.bytes += len(md.encode())
         if self.bytes > PAQUETE_MB * 2 ** 20:
             self.cerrar()
+        elif time.time() - self.desde > CADA_TANTO and len(self.filas) >= 2:      # si la máquina se cae, que no se pierda todo
+            self.cerrar()
+            if self.fichas:
+                self.fichas.cerrar()
+            self.palabras.cerrar()
 
     def cerrar(self):
         if not self.filas:
@@ -1787,6 +1854,9 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
                 except Exception as e:
                     id_, md, fila = x['id'], None, dict(id=x['id'], titulo=x['titulo'], tipo=x['tipo'], estado='falla: ' + type(e).__name__,
                                                        claves=[u.get('clave', '') for u in x['usos']])
+                if fila['estado'] == 'no: igual':             # un digital que no hacía falta leer de nuevo
+                    cuenta['igual'] += 1
+                    continue
                 paq.sumar(id_, md, fila)
                 cuenta[fila['estado'].split(':')[0]] += 1
                 if fila.get('via') == 'buzón':

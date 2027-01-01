@@ -3,10 +3,13 @@
 Se mira página por página: un escaneo es una imagen que ocupa casi toda la hoja y no tiene texto
 visible (puede tener una capa de texto invisible de un OCR viejo: igual cuenta como escaneo).
 """
+import re
+
 import numpy as np
 import pymupdf
 
 pymupdf.TOOLS.mupdf_display_errors(False)
+CLEAR = re.compile(r'^(?:[A-Z]{6}\+)?Fd\d{3,}')
 
 
 def texto_visible(p):
@@ -19,6 +22,28 @@ def texto_visible(p):
     except Exception:
         n = len(p.get_text().strip())
     return n
+
+
+def ocr_a_la_vista(p):
+    """¿La página es un escaneo pasado por el «ClearScan» de Acrobat? Las letras que se ven son dibujos sacados de la foto («Fd170634»)
+    y el texto que guardan es el de un OCR viejo, con sus errores."""
+    n = m = 0
+    try:
+        for s in p.get_texttrace():
+            k = len(s.get('chars', ()))
+            n += k
+            m += k if CLEAR.match(s.get('font', '')) else 0
+    except Exception:
+        return False
+    return n > 40 and m > .5 * n
+
+
+def con_ocr_a_la_vista(ruta, muestra=14):
+    d = pymupdf.open(ruta)
+    if d.needs_pass and not d.authenticate(''):
+        return False
+    idx = range(len(d)) if len(d) <= muestra else sorted(set(np.linspace(0, len(d) - 1, muestra).astype(int)))
+    return any(ocr_a_la_vista(d[int(i)]) for i in idx)
 
 
 def cobertura_imagen(p):

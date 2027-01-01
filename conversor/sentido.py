@@ -215,6 +215,9 @@ def en_bloques(grupo):
             if sol > .6 * al and r['x0'] >= a['x1'] - 2:            # el mismo renglón partido por un espacio
                 a['t'] += ' ' + r['t']
                 a['x1'], a['y0'], a['y1'] = max(a['x1'], r['x1']), min(a['y0'], r['y0']), max(a['y1'], r['y1'])
+                for k in ('l', 'it', 'mat'):
+                    if k in a and k in r:
+                        a[k] = a[k] + r[k]
                 continue
             if r['y0'] - a['y1'] < .75 * al and r['y0'] >= a['y0'] - .3 * al:
                 out[-1].append(dict(r))

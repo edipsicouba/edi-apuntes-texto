@@ -31,11 +31,11 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, clasificar, consenso, notas, red, sentido
+from . import buzon, clasificar, consenso, cursiva, notas, red, sentido, simbolos
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
-VERSION = 4
+VERSION = 5                                             # 5: símbolos y viñetas con su signo, cursivas entre *asteriscos*
 MARCA = 'Apuntes digitales | EDI Psicología UBA'
 CABECERAS_NUESTRAS = ('Apuntes digitales | EDI Psicología UBA', 'Apuntes digitales · EDI Psicología UBA',
                       'Versión en texto hecha a partir del escaneo')
@@ -158,7 +158,7 @@ def idioma_de(texto):
 
 # ---------------------------------------------------------------- de la página a renglones
 def _limpio(t):
-    t = unicodedata.normalize('NFC', t.replace('\u00ad', '-').replace('\ufb01', 'fi').replace('\ufb02', 'fl')
+    t = unicodedata.normalize('NFC', simbolos.llanas(t.replace('\u00ad', '-')).replace('\ufb01', 'fi').replace('\ufb02', 'fl')
                               .replace('\ufb00', 'ff').replace('\ufb03', 'ffi').replace('\ufb04', 'ffl')
                               .replace('\u200b', '').replace('\ufeff', ''))
     return re.sub(r'[ \t\u00a0\u2002-\u200a\u202f\u205f\u3000]+', ' ', t).strip()
@@ -170,7 +170,11 @@ def _dict(p):
 
 def _spans(sp):
     """Texto de un renglón digital. Las cifras voladas (llamadas de nota, potencias) quedan marcadas para no confundirse con
-    la palabra a la que van pegadas."""
+    la palabra a la que van pegadas. Las letras de símbolos (viñetas, griegas) salen con su signo."""
+    for s in sp:
+        if 'crudo' not in s:
+            s['crudo'] = s['text']
+            s['text'] = simbolos.traducir(s['text'], s['font'], not any(x['text'].strip() for x in sp[:sp.index(s)]))
     if not any(s['flags'] & 1 for s in sp):
         return ''.join(s['text'] for s in sp)
     c = collections.Counter()
@@ -186,6 +190,9 @@ def _spans(sp):
             t = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), t)
         out.append(t)
     return ''.join(out)
+
+
+VINETA_MALA = re.compile(r'^(?:\ufffd{1,2}(?:\s+(?=\S)|(?=[A-ZÁÉÍÓÚÑ¿¡«"“(]))|[λνυϖ]\s*(?=[A-ZÁÉÍÓÚÑ¿¡«"“(][a-záéíóúñA-ZÁÉÍÓÚÑ])|[§Øüø]\s+(?=[^\W\d]{2}))')   # un dibujo sin nombre al empezar el renglón: una viñeta
 
 
 def bloques(p, nuestra, unir=True):
@@ -221,7 +228,9 @@ def bloques(p, nuestra, unir=True):
                 x0, y0, x1, y1 = p.rect.height - y1, x0, p.rect.height - y0, x1
             elif sentido == (0, 1):
                 x0, y0, x1, y1 = y0, p.rect.width - x1, y1, p.rect.width - x0
+            t = VINETA_MALA.sub('• ', t)
             r = dict(t=t, x0=x0, y0=y0, x1=x1, y1=y1, c=sum(s['size'] * len(s['text']) for s in sp) / n,
+                     it=cursiva.de_tramos(sp) if not nuestra else [], mat=0 if nuestra else simbolos.formulas(sp),
                      n=sum(len(s['text']) for s in sp if s['flags'] & 16 or 'bold' in s['font'].lower()) > .8 * n)
             if len(t) > 3:                                # el mismo renglón impreso dos veces (sombras y negritas simuladas)
                 q = (t, round(x0 / 3), round(y0 / 3))
@@ -237,6 +246,7 @@ def bloques(p, nuestra, unir=True):
                         a['x1'] = r['x1']
                         continue
                     a['t'] += ('' if notas.VOLADA.match(t) else ' ') + t
+                    a['it'], a['mat'] = a['it'] + r['it'], a['mat'] + r['mat']
                     a['x1'], a['y0'], a['y1'] = r['x1'], min(a['y0'], r['y0']), max(a['y1'], r['y1'])
                     continue
             ren.append(r)
@@ -287,7 +297,7 @@ def en_orden(p, nuestra, bs):
     return bs, False
 
 
-NUESTRO = re.compile(r'apuntes digitales.{0,6}EDI|versión en texto hecha a partir|(?:scanned|escaneado|digitalizado) (?:by|with|con) cam ?scanner', re.I)
+NUESTRO = re.compile(r'apuntes digitales.{0,6}EDI|apuntes digitales.{0,9}psicolog[ií]a uba|versión en texto hecha a partir|(?:scanned|escaneado|digitalizado) (?:by|with|con) cam ?scanner', re.I)
 _LEX = None
 
 
@@ -331,7 +341,7 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
     if giro:
         vieja = []
     ruta = os.path.join(tmp, f'c{num}.pgm')
-    marcas, tam = [], {}
+    marcas, tam, hoja = [], {}, []
 
     def imagen(dpi):
         lado = ancho * alto * (dpi / 72) ** 2
@@ -353,7 +363,9 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
 
     def lectura_red():
         dpi, ms = imagen(300), []
-        ws = red.leer(cv2.imread(ruta, 0), dpi / 72, ms, tam)
+        g = cv2.imread(ruta, 0)
+        hoja[:] = [g, dpi / 72]
+        ws = red.leer(g, dpi / 72, ms, tam)
         marcas.extend(ms)
         return ws
     try:
@@ -414,6 +426,10 @@ def por_consenso(p, tmp, idioma='spa', capa=True):
         if r['id'] in tam:                                       # el tamaño de la letra, medido por la red
             r['tam'] = r['c'] = tam[r['id']]
     n_notas = notas.poner(rs, marcas, lambda r, x: consenso._altura(r['eje'], x)) if marcas else 0
+    try:
+        cursiva.en_hoja(rs, a, hoja, consenso._altura)
+    except Exception:                                            # las cursivas son un agregado: si fallan, el texto queda igual
+        pass
     bs = consenso.en_bloques(rs)
     orde = False
     nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
@@ -546,10 +562,10 @@ def parrafos(bs, cuerpo=None):
                     nuevo = True
                 elif r.get('tam') and act['ren'] >= 2 and act['chico'] is not None and FIN.search(a['t']) and all(x['c'] < .86 * act['c'] / act['l'] for x in b[i:i + 2]):
                     nuevo = True                                         # la letra se achica: empiezan las notas
-                elif re.match(r'^(?:[•▪■●○►✓\-–—]\s|\d{1,2}[.)]\s|[a-z][.)]\s)', r['t']) and (corto or FIN.search(a['t'])):
+                elif re.match(rf'^(?:[{simbolos.VINETA}\-–—]\s|\d{{1,2}}[.)]\s|[a-z][.)]\s)', r['t']) and (corto or FIN.search(a['t'])):
                     nuevo = True
             if nuevo:
-                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'),
+                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'), it=cursiva.de_renglon(r),
                            mar=isinstance(r.get('b'), tuple) and r['b'][1:2] == (red.MARGEN,))
                 out.append(act)
             else:
@@ -559,6 +575,7 @@ def parrafos(bs, cuerpo=None):
                 act['n'] = act['n'] and r['n']
                 act['ren'] += 1
                 act['y1'] = r['y1']
+                act['it'] = act['it'] + cursiva.de_renglon(r)
     # un bloque que sigue la oración del anterior
     fin = []
     for q in out:
@@ -571,6 +588,7 @@ def parrafos(bs, cuerpo=None):
             if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
                 a['t'] = _unir(a['t'], q['t'], cortes)
                 a['ren'] += q['ren']
+                a['it'] = a['it'] + q['it']
                 a['n'] = a['n'] and q['n']
                 continue
         fin.append(q)
@@ -618,12 +636,18 @@ def _unir(a, b, cortes):
 
 
 # ---------------------------------------------------------------- de párrafos a .md
+VINETA = re.compile(rf'^[{simbolos.VINETA}]\s*')
+
+
 def _md(q):
-    t = q['t']
+    t = cursiva.poner(q['t'].replace('*', '\\*').replace('\ue00a', '\\*'), q.get('it') or ())
+    if q.get('tit') and re.match(VINETA, t):                     # una viñeta en letra grande o negrita sigue siendo una viñeta
+        x = re.sub(VINETA, '', t).strip()
+        return '- ' + ('**' + x + '**' if q['tit'] == 4 and x else x)
     if q.get('tit'):
-        return ('#' * q['tit'] + ' ' + t.lstrip('#').strip()) if q['tit'] < 4 else '**' + t.replace('*', '').strip() + '**'
-    if re.match(r'^[•▪■●○►✓]\s*', t):
-        return '- ' + re.sub(r'^[•▪■●○►✓]\s*', '', t)
+        return ('#' * q['tit'] + ' ' + t.lstrip('#').strip()) if q['tit'] < 4 else '**' + t.strip() + '**'
+    if re.match(VINETA, t):
+        return '- ' + re.sub(VINETA, '', t)
     if t[:1] in '#>' or re.fullmatch(r'[-=*_ ]{3,}', t):
         return '\\' + t
     return t
@@ -703,6 +727,32 @@ def _ocr_simple(p, q, ws, tmp, idioma):
         q['falla'] = type(e).__name__
 
 
+SIN_SIGNO = re.compile('[\ufffd\ue00b-\uf8ff]')
+
+
+def reponer(bs, leidos):
+    """Palabras de un PDF digital con una letra sin nombre («general\ufffds»): se completan con lo que se lee en la imagen, si es la
+    misma palabra con esa letra. Devuelve cuántas."""
+    a = [(r, i, w) for b in bs for r in b for i, w in enumerate(r['t'].split(' '))]
+    b = [w for x in leidos for r in x for w in r['t'].split(' ')]
+    u, v, n = [cursiva.nuc(w) or w for _, _, w in a], [cursiva.nuc(w) or w for w in b], 0
+    nuevo = {}
+    for op, a0, a1, b0, b1 in difflib.SequenceMatcher(None, u, v, autojunk=False).get_opcodes():
+        for k in range(a0, a1):
+            r, i, w = a[k]
+            if not SIN_SIGNO.search(w):
+                continue
+            pat = re.compile(''.join('.{0,3}?' if SIN_SIGNO.match(c) else re.escape(c) for c in w), re.I)
+            cand = [x for x in b[max(0, b0 - 1):b1 + 1] if pat.fullmatch(x)] if SIN_SIGNO.sub('', w) else \
+                   [x for x in b[b0:b1] if len(x) <= 2] if a1 - a0 == b1 - b0 else []
+            if len(set(cand)) >= 1:
+                nuevo.setdefault(id(r), (r, {}))[1][i] = cand[0]
+                n += 1
+    for r, m in nuevo.values():
+        r['t'] = ' '.join(m.get(i, w) for i, w in enumerate(r['t'].split(' ')))
+    return n
+
+
 def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
     """Páginas del PDF: [{'k' (tipo), 'bs' (bloques), 'alto', …}].
     Tipo: d digital · s escaneo con su capa · o leída acá · c leída por consenso · b en blanco · i imagen sin letras ·
@@ -740,7 +790,10 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
             q['bs'], q['orde'] = en_orden(p, nuestra, bs)
             if len(ws) >= 25:
                 malas = sum(1 for w in ws if not P.conocida(w))
-                if malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
+                nos = len(SIN_SIGNO.findall(tx))
+                if nos and nos <= max(12, .03 * len(tx)):
+                    q['nos'] = nos                               # pocas letras sin nombre: se busca cada palabra en la imagen
+                if nos > max(12, .03 * len(tx)) or '\ufffd' * 4 in tx or malas > .45 * len(ws) or len(tx) > 200 and sum(c.isalpha() for c in tx) < .45 * len(tx.replace(' ', '')):
                     leer = True                                  # la letra se ve bien, pero el texto que guarda es basura
                     q['malas'] = malas / len(ws)
         pags.append(q)
@@ -798,6 +851,15 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False):
         else:
             hechas = [releer(x) for x in cola]
         cola = [x for x, h in zip(cola, hechas) if not h]
+    if cons and con_ocr:
+        for i, q in enumerate(pags):
+            if q['k'] == 'd' and q.get('nos') and a_tiempo(CONS_MAX_SEG):
+                try:
+                    r = por_consenso(d[i], tmp, idioma, capa=False)
+                    if r:
+                        q['rep'] = reponer(q['bs'], r['bs'])
+                except Exception as e:
+                    q['falla'] = type(e).__name__
     for i, leer, ws in cola:
         if leer:
             if con_ocr and a_tiempo(OCR_MAX_SEG if not cons else CONS_MAX_SEG):
@@ -840,6 +902,14 @@ MOTA = re.compile(r'(?<!, )\b(de|del|la|el|los|las|en|con|por|un|una|al|su|sus|s
 ROMANO = re.compile(r'\b([Ll]ibro|[Tt]omo|[Cc]apítulo|[Cc]ap\.|[Ss]iglo|[Pp]arte|[Vv]olumen|[Vv]ol\.|[Aa]cto|[Tt]ítulo|[Ss]ección|[Gg]rado|Congreso|Juan Pablo|Napoleón|Guerra) (111|11)\b(?![.,]?\d)')
 
 
+# «Fantasma Il.», «tomo Ill»: números romanos leídos como eles
+DOS_I = re.compile(r'(\b(?:[Ll]ibro|[Tt]omo|[Cc]apítulo|[Cc]ap\.|[Ss]iglo|[Pp]arte|[Vv]olumen|[Vv]ol\.|[Aa]cto|[Tt]ítulo|[Ss]ección|[Gg]rado|Juan Pablo|Napoleón|Guerra) )I(l{1,2})\b|(?<=[a-záéíóúñ:;.] )I(l{1,2})(?=[.,:;)])')
+
+
+def _dos_i(m):
+    return (m.group(1) or '') + 'I' + 'I' * len(m.group(2) or m.group(3))
+
+
 def _romano(m):
     return m.group() if m.group(2) == '11' and not re.match(r'(?:[Ss]iglo|[Tt]omo|Juan Pablo|Napoleón)', m.group(1)) else m.group(1) + ' ' + 'I' * len(m.group(2))
 
@@ -880,9 +950,10 @@ def armar(pags, castellano=True):
                     continue
                 v = [X.ficha(t, True) if len(t) > 3 else (t, False) for t in x['t'].split(' ')]
                 q['arr'] = q.get('arr', 0) + sum(1 for _, b in v if b)
-                x['t'] = ROMANO.sub(_romano, LO.sub(r'\1lo \2', MOTA.sub(r'\1 ', ' '.join(a for a, _ in v))))
-        if castellano:
-            for x in ps:
+                x['t'] = DOS_I.sub(_dos_i, ROMANO.sub(_romano, LO.sub(r'\1lo \2', MOTA.sub(r'\1 ', ' '.join(a for a, _ in v)))))
+        for x in ps:
+            x['t'] = simbolos.con_y(x['t'], q['k'] in 'cso')
+            if castellano:
                 x['t'] = LETRA_NUM.sub(_letra, x['t'])
         pie = next((k for k, x in enumerate(ps) if k and notas.ABRE.match(x['t'])), len(ps))
         for k, x in enumerate(ps):
@@ -942,6 +1013,9 @@ def _pandoc(ruta, de):
     r = subprocess.run(['pandoc', '-f', de, '-t', 'gfm-raw_html', '--wrap=none', ruta], capture_output=True, text=True, timeout=300)
     t = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', r.stdout)
     return unicodedata.normalize('NFC', t).strip()
+
+
+CURSIVA = re.compile(r'(?<![\w*\\])\*(?=[^\s*])[^*\n]+?(?<=[^\s\\])\*(?![\w*])')
 
 
 def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
@@ -1017,12 +1091,13 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
             cuerpo = '\n'.join(filas)
         else:
             cuerpo = _pandoc(con, 'docx')
+        cuerpo = simbolos.con_y('\n'.join(simbolos.llanas(simbolos.traducir(x, '', True)) for x in cuerpo.split('\n')))
         n, raras, mez, sig = medir(cuerpo)
         if n < 5 and clase in ('docx', 'doc', 'rtf'):        # un Word que solo tiene fotos: se lee como PDF
             pdf = _soffice(con, 'pdf', tmp)
         else:
             datos = dict(paginas=1, tipos='d', w=[n], r={0: dict(raras)} if raras else {}, m={0: mez[:60]} if mez else {},
-                         s=[sig], cortes=[0, 0], mayus=mayusculas(cuerpo), idioma=idioma_de(cuerpo), clase=clase,
+                         s=[sig], sim=[len(SIN_SIGNO.findall(cuerpo))], cortes=[0, 0], mayus=mayusculas(cuerpo), idioma=idioma_de(cuerpo), clase=clase,
                          de_donde='archivo original')
             md = re.sub(r'\n{3,}', '\n\n', cabecera(item, datos) + '\n' + cuerpo + '\n')
             datos.update(seg=round(time.time() - t0, 1), letras=len(cuerpo))
@@ -1062,7 +1137,11 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
                  de_donde=dd, repetidos=rep, notas=volados, **inf)
     datos['imp'] = sum(sentido.sin_sentido(q['t'])[0] for x in ps for q in x)
     datos['flu'] = [sentido.fluidez(' ¶ '.join(q['t'] for q in x)) for x in ps]
+    datos['sim'] = [len(SIN_SIGNO.findall(t)) for t in textos]       # signos que nadie supo leer
+    datos['mat'] = [sum(r.get('mat', 0) for b in q['bs'] for r in b) if q['k'] == 'd' else 0 for q in pags]   # fórmulas
+    datos['cur'] = sum(1 for t in textos for _ in CURSIVA.finditer(t))
     if cons:
+        datos.update(repu=sum(q.get('rep', 0) for q in pags))
         datos.update(cons=2 if red.hay() else 1, dud=[q.get('dud', 0) for q in pags], dis=[q.get('dis', 0) for q in pags],
                      red=sum(1 for q in pags if q.get('red')), arr=sum(q.get('arr', 0) for q in pags),
                      orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),

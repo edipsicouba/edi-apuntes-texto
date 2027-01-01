@@ -146,7 +146,7 @@ def _calle(rs, x0, x1, alto_linea):
             b0, b1 = min(r['y0'] for r in der), max(r['y1'] for r in der)
             comun = min(a1, b1) - max(a0, b0)
             pl = lambda v: sum(len(r['t'].split()) for r in v) / len(v)
-            an = lambda v: sorted(r['x1'] - r['x0'] for r in v)[len(v) // 2]
+            an = lambda v: sorted(r['x1'] - r['x0'] for r in v)[min(len(v) - 1, int(.72 * len(v)))]      # de un lado puede haber un gráfico, con sus números, arriba del texto
             if comun > .4 * min(a1 - a0, b1 - b0) and pl(izq) >= 2.5 and pl(der) >= 2.5 and an(izq) > .16 * ancho and an(der) > .16 * ancho:
                 p = (len(cruzan), -min(len(izq), len(der)), abs(x - (x0 + x1) / 2))
                 if mejor is None or p < mejor[0]:
@@ -231,7 +231,10 @@ def ordenar(rs, prof=0):
     out, izq, der = [], [], []
 
     def soltar():
-        for lado in (izq, der):
+        med = lambda v, f: sorted(map(f, v))[len(v) // 2]
+        an, le = lambda r: r['x1'] - r['x0'], lambda r: r.get('tam') or r['y1'] - r['y0']
+        notas_ = len(izq) >= 4 and len(der) >= 4 and med(izq, an) < .5 * med(der, an) and med(izq, le) < .93 * med(der, le)      # notas en el margen izquierdo, en letra más chica: van después del texto
+        for lado in (der, izq) if notas_ else (izq, der):
             if lado:
                 out.extend(ordenar(list(lado), prof + 1))
         izq.clear()
@@ -249,6 +252,26 @@ def ordenar(rs, prof=0):
             der.append(r)
     soltar()
     return out
+
+
+def mezcladas(rs):
+    """¿Están intercalados los renglones de dos columnas que no tienen nada que ver (las notas al margen y el texto)? Se ve en el lugar, sin
+    entender lo que dicen: cambian de lado a cada rato y los de un lado no están a la altura de los del otro, como sí pasa en un cuadro."""
+    if len(rs) < 10:
+        return False
+    al = sorted(r['y1'] - r['y0'] for r in rs)[len(rs) // 2] or 10
+    c = _calle(por_renglon(rs), min(r['x0'] for r in rs), max(r['x1'] for r in rs), al)
+    if not c:
+        return False
+    x, g = c
+    lado = [0 if r['x1'] <= x + g else 1 if r['x0'] >= x - g else None for r in rs]
+    v = [s for s in lado if s is not None]
+    if sum(a != b for a, b in zip(v, v[1:])) < 6:
+        return False
+    cy = [[(r['y0'] + r['y1']) / 2 for r, s in zip(rs, lado) if s == k] for k in (0, 1)]
+    a, b = sorted(cy, key=len)
+    d = sorted(min(abs(y - z) for z in b) / al for y in a if min(b) - al < y < max(b) + al)
+    return len(d) >= 4 and d[len(d) // 2] > .17
 
 
 def en_bloques(grupo):

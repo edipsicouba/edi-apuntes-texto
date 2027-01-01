@@ -20,7 +20,7 @@ import threading
 import numpy as np
 
 from . import red, sentido
-from .consenso import CONF
+from .consenso import CONF, CORREO, ORDINAL
 from .cursiva import nuc
 
 LECTORES = (('rapido.onnx', 'ctc'), ('parseq.onnx', 'corrido'), ('vitstr.onnx', 'corrido'))      # el primero tarda diez veces menos que los otros
@@ -295,7 +295,7 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             if 'cs' not in como:                                 # una fórmula
                 continue
             n = BORDES.match(t).group(2)
-            if not re.search(r'[^\W\d_]{2}|\d', n) or ' ' in n and not marca:
+            if not re.search(r'[^\W\d_]{2}|\d', n) or ' ' in n and not marca or ORDINAL.match(t) or CORREO.search(t):      # «33ª» no la ve ningún otro lector
                 continue
             rara = not marca and n.isalpha() and (len(n) >= 4 and V.existe(n) < 1 or dudosa(n, V))
             if not marca and not rara and not completa:

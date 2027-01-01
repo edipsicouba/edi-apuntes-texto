@@ -381,7 +381,8 @@ def _tres_rayas(bandas, x0, x1, cortas):
             if ant is not None:
                 otras = [n for n, x in enumerate(ant) if x]
                 cerca = f[0]['y'] - max(o['y'] for x in ant for o in x) < 1.75 * z
-                if cerca and len(hay) < max(2, .6 * len(otras)) and all(ant[n] for n in hay) and not any(re.fullmatch(r'[\d.,%()±<>=\s*-]+', o['t']) for o in f):
+                ancho = any(o['x0'] < x - 1.5 and o['x1'] > x + 1.5 for o in f for x in cortes)      # «b. 84 adultos normales, de 18 a 59 años»: un subtítulo, de columna a columna
+                if cerca and not ancho and len(hay) < max(2, .6 * len(otras)) and all(ant[n] for n in hay) and not any(re.fullmatch(r'[\d.,%()±<>=\s*-]+', o['t']) for o in f):
                     u, w = ant[hay[0]][-1]['t'], f[0]['t']
                     junto = hay[0] > 0 or bool(re.match(r'^[a-záéíóúüñ(]', w)) or bool(CUELGA.search(u))
             if junto:

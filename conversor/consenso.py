@@ -73,6 +73,10 @@ def nucleo(t):
 
 FECHA = re.compile(r'^\W*(?:1[6-9]|20)\d\d[a-k]\W*$')
 FECHA5 = re.compile(r'^\W*(?:1[6-9]|20)\d\d\d\W*$')
+GRIEGA = re.compile(r'(?:nom|log|graf|pat|fil|fob|metr|gon|scop|iatr|tom|trof|erg|sof|plej|ples|algi|crac)ías?$')      # «heteronomía»: lleva tilde aunque no esté en el diccionario
+CORREO = re.compile(r'[\w.+-]{2,}@[\w-]{2,}(?:\.[\w-]{2,})+')
+ABRE_ADM, ABRE_PRE = '\ue0a1', '\ue0bf'
+ORDINAL = re.compile(r'^[(«“"]*(\d{1,3})\.?[º°ª][.,;:)»”"]*$')
 PARTES = re.compile(rf"^([^\w{L}]*)(.*?)([^\w{L}]*)$", re.S)
 PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
 
@@ -81,7 +85,12 @@ PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
 VIEJAS = set('''rió lió fió pió guió crió frió ciñó riñó guión truhán ión huí huís fié lié rié crié guié vió dió fué fuí ví dí ésa ésas ése ésos
     ésta éstas éste éstos aquél aquélla aquéllas aquéllos sólo jesuíta jesuítas jesuítico oíd reír'''.split())
 UIDO = re.compile(r'\w+uíd[oa]s?')
-NUNCA = {'ésto': 'esto', 'éso': 'eso', 'aquéllo': 'aquello'}       # estas no llevaron tilde nunca: es una mota
+NUNCA = {'ésto': 'esto', 'éso': 'eso', 'aquéllo': 'aquello', 'alres': 'aires'}       # estas no llevaron tilde nunca: es una mota
+FRAGMENTOS = set('''ción ciones cion sión siones tación taciones dación daciones nación­ miente­ mento mentos dades idad idades tado tada tados tadas ciente cientes tante tantes
+    guna gunas guno gunos cuen tros aque tien siste deci cias cios ble bles tivo tiva tivos tivas bilidad bilidades mientras­ enel enla dela delas delos quela quelos
+    porla conla porel conel sobrela parala paralos ellos­ cuan­ tambié despué'''.replace('\n', ' ').split()) - set()      # pedazos de palabras cortadas y palabras pegadas, que de tanto aparecer en la web figuran en las listas
+OTRAS_LENGUAS = set('ius sic quo vis lex rei res lac nec sui pro per cum ens vox ego ipso ipsa mens corpus modus opus dies'.split())
+FRAGMENTOS = {w for w in FRAGMENTOS if '\u00ad' not in w}
 NOMBRES = '''barbara baron vera millon latin hare angel angeles leon salmon carbon alem parr guardian rie lei implico abarco intentare
     defini citara efectuo actue cubito pharmakon defusion ecrits principe'''.split()        # «Millon», «Hare», «Vera»: apellidos y otros idiomas
 
@@ -154,6 +163,16 @@ class Voto:
             v = [x for x in cs if FECHA.match(x[0])]
             if v:
                 return max(v, key=lambda x: (sum(y[0] == x[0] for y in v), x[1]))[0], False
+        v = [x for x in cs if CORREO.fullmatch(x[0].strip('.,;:()<>')) and x[1] >= 60] if any('@' in t for t in antes) else ()
+        if v:                                                    # «contacto@editorial.com», leído «contacto 6 editorial.com»
+            return max(v, key=lambda x: (x[2], x[1]))[0], False
+        if self.peso_red and any(t[-1:] in 'º°ª' or ORDINAL.match(t) for t in antes):      # «1º», «33ª»: la red los ve; Tesseract lee «1?», «1%»
+            v = [(x, ORDINAL.match(x[0])) for x in cs]
+            v = [(x, m) for x, m in v if m]
+            if v:
+                x, m = max(v, key=lambda u: (u[0][2], u[0][1]))
+                if all(not t or re.match(rf'^\W*{m.group(1)}(?:[^\d\s]{{0,2}}|[09])\W*$', t) for t in antes):
+                    return x[0], False
         if any(t[-1:] == '!' for t in antes):                    # «de!»: la ele final tomada por un signo
             cs = [(t[:-1] + 'l', c, p) if t[-1:] == '!' and any(u.rstrip('.,;:)') == t[:-1] + 'l' for u in antes) else (t, c, p) for t, c, p in cs]
             antes = [t for t, _, _ in cs]
@@ -192,6 +211,9 @@ class Voto:
                 s -= 1.0
             if '-' in n and any(m != n and m.replace(' ', '-') == n for m in g):    # «El-tema»: una mota entre dos palabras
                 s -= .7
+            if ' ' in n and e == 1 and any(len(q) == 1 for q in n.split()) and any(     # «de o» por «debo»: una letra que no se ve
+                    ' ' not in m and 0 <= len(m) - len(n.replace(' ', '')) <= 2 and self.existe(m) == 1 and self._adentro(n.replace(' ', ''), m) for m in g if m):
+                s -= .9
             x = n.lower().split()
             if x and self.castellano:                            # y cuál va mejor con las vecinas
                 s += .15 * ((sentido.sigue(ant, x[0]) if ant else 0) + (sentido.sigue(x[-1], sig) if sig else 0))
@@ -217,6 +239,20 @@ class Voto:
                 b = next((m for m in o[1:] if m == o[0][:1].lower() + o[0][1:]), None)
                 if b:
                     o = [b] + [m for m in o if m != b]
+            elif empieza == 2 and o[0][:1] in 'ickmopsuvwxyz':       # «2. Introduciendo»: y al revés, después de un punto, si la red la vio mayúscula
+                b = next((m for m in o[1:] if m == o[0][:1].upper() + o[0][1:] and any(nucleo(t) == m and p == self.peso_red for t, _, p in cs)), None)
+                if b:
+                    o = [b] + [m for m in o if m != b]
+            if len(o[0]) == 1 and o[0].isalpha() and not (o[0] == 'y' or o[0] in 'aeouAO'):      # «AE, 7» leído «AE, Y»
+                b = next((m for m in o[1:] if m.isdigit() and any(nucleo(t) == m and p == self.peso_red and k >= 88 for t, k, p in cs)), None)
+                if b:
+                    o = [b] + [m for m in o if m != b]
+            b = next((m for m in o[1:] if re.search('[äöüÄÖÜ]', m) and m.translate(ACENTOS).lower() == o[0].translate(ACENTOS).lower() and m != o[0]), None)
+            if b and any(nucleo(t) == b and p == self.peso_red and k >= 80 for t, k, p in cs) and (self.existe(o[0]) < 1 or not self.X or self.X.z.get(o[0].lower(), 0) < 3.2):
+                o = [b] + [m for m in o if m != b]               # «Über», que el modelo de castellano escribe «Uber»
+            b = next((m for m in o[1:] if len(m) > 2 and DE_AFUERA.search(m) and m.translate(ACENTOS).lower() == o[0].translate(ACENTOS).lower()), None) if self.X else None
+            if b and self.X.de_afuera(o[0]) and any(nucleo(t) == b and p == self.peso_red and k >= 80 for t, k, p in cs):
+                o = [b] + [m for m in o if m != b]               # «Molière», «Collège», «São»
         n, a = o[0], g[o[0]]
         tot = sum(b['v'] for b in g.values())
         conf = {k: max((c for t, c, _ in cs if nucleo(t) == k), default=0) for k in g}
@@ -239,6 +275,12 @@ class Voto:
         t = self._signos(a['t'].most_common(1)[0][0], cs, sigue)
         self.arreglos += t not in antes
         return t, dud
+
+    @staticmethod
+    def _adentro(a, b):
+        """¿Están las letras de «a», en orden, adentro de «b»?"""
+        it = iter(b.lower())
+        return all(x in it for x in a.lower())
 
     def _signos(self, t, cs, sigue=False):
         """Los signos que van pegados a la palabra, como los vio la red: con fotocopias malas, Tesseract toma motas por puntos y
@@ -264,6 +306,10 @@ class Voto:
             if not sigue and '-' in y and re.search('[—–]', x):       # la raya larga, que la red dibuja como guion
                 y = y.replace('-', re.search('[—–]', x).group(), 1)
             out.append(y)
+        for s in '¡¿' if self.X else '':                         # la red no los conoce a todos: «¡Qué» le queda «Qué»
+            v = [c for x, c, p in cs if p != self.peso_red and s in PARTES.match(x).group(1) and nucleo(x)]
+            if s not in out[0] and v and (len(v) > 1 or max(v) >= 80):
+                out[0] = out[0].rstrip('!¡i') + {'¡': ABRE_ADM, '¿': ABRE_PRE}[s]      # queda si después aparece el que cierra
         return out[0] + a.group(2) + out[1]
 
     def _parecidas(self, o, g, cs, pts, ant, sig):
@@ -453,6 +499,81 @@ def _altura(eje, x):
     return y0 + min(max(t, -1.5), 2.5) * (y1 - y0)
 
 
+def _sin_dobles(ws):
+    """Con un renglón torcido o subrayado, Tesseract lo lee a veces dos veces, en dos renglones («al hombre hombre»): queda lo que leyó mejor."""
+    if len(ws) < 8:
+        return ws
+    alt = sorted(w[3] - w[1] for w in ws)[len(ws) // 2]
+    ren = {}
+    for w in ws:
+        ren.setdefault(w[6], []).append(w[5])
+    vale = lambda w: .5 * w[5] + .5 * sum(ren[w[6]]) / len(ren[w[6]])
+    o, fuera = sorted(range(len(ws)), key=lambda i: ws[i][0]), set()
+    for a, i in enumerate(o):
+        if i in fuera:
+            continue
+        u = ws[i]
+        for j in o[a + 1:]:
+            v = ws[j]
+            if v[0] >= u[2]:
+                break
+            if j in fuera or v[6] == u[6] or abs((u[1] + u[3]) - (v[1] + v[3])) / 2 > .42 * alt:
+                continue
+            if min(u[2], v[2]) - v[0] > .6 * min(u[2] - u[0], v[2] - v[0]):
+                fuera.add(j if vale(u) >= vale(v) else i)
+                if i in fuera:
+                    break
+    return [w for i, w in enumerate(ws) if i not in fuera]
+
+
+TERMINA = re.compile(r'(?:^\(?\w{1,2}|\w{5,})[.!?…]$')         # terminó una oración, o es el número de un ítem
+NUMERO = re.compile(r'^[(<>]?\d{1,4}(?:[.,:]\d+)?(?:[-–/]\d{1,4}(?:[.,:]\d+)?)?[.,;)%*]*$')
+
+
+def _solas(lecturas, base):
+    """Números de un cuadro que ningún renglón de la base pisa y que dos lecturas firmes vieron igual en el mismo lugar: {id de la palabra:
+    número de celda}. Sin esto se perdían, o iban a parar al renglón de la columna de al lado (a veces, a los dos)."""
+    hay = []
+    for k, ws in enumerate(lecturas[1:], 1):
+        for w in ws:
+            if not NUMERO.match(w[4]) or w[5] < 70:
+                continue
+            cy, al = (w[1] + w[3]) / 2, max(1, w[3] - w[1])
+            if any(r['ymin'] - r['al'] < cy < r['ymax'] + r['al'] and _sol(w[0], w[2], r['x0'], r['x1']) > -.6 * r['al'] and
+                   abs(cy - _altura(r['eje'], (w[0] + w[2]) / 2)) <= .75 * max(r['al'], al) for r in base):
+                continue
+            hay.append((k, w))
+    out, n = {}, 0
+    for i, (k, w) in enumerate(hay):
+        if id(w) in out:
+            continue
+        otras = [(j, u) for j, u in hay[i + 1:] if j != k and id(u) not in out and nucleo(u[4]) == nucleo(w[4]) and
+                 _sol(w[0], w[2], u[0], u[2]) > .5 * min(w[2] - w[0], u[2] - u[0]) and _sol(w[1], w[3], u[1], u[3]) > .4 * min(w[3] - w[1], u[3] - u[1])]
+        if otras:
+            n += 1
+            for j, u in [(k, w)] + otras:
+                out[id(u)] = (n, j, u)
+    return out
+
+
+def _poner_solas(base, celdas, cuantas):
+    """Esos números, cada uno como un renglón más, al lado del que está a su altura."""
+    por = {}
+    for n, k, w in celdas.values():
+        por.setdefault(n, []).append((k, w))
+    for v in por.values():
+        k, w = v[0]
+        o = [[] for _ in range(cuantas)]
+        for j, u in v:
+            o[j].append(u)
+        cy, al = (w[1] + w[3]) / 2, max(1, w[3] - w[1])
+        izq = [i for i, r in enumerate(base) if r['x1'] <= w[0] + 1 and abs(r['cy'] - cy) < .75 * max(al, r['al'])]
+        arr = [i for i, r in enumerate(base) if r['cy'] <= cy + .3 * al and _sol(r['x0'], r['x1'], w[0], w[2]) > 0]
+        i = max(izq, key=lambda i: base[i]['x1']) + 1 if izq else max(arr, key=lambda i: base[i]['cy']) + 1 if arr else 0
+        b = base[i - 1]['b'] if i else (base[0]['b'] if base else (0, 0))
+        base.insert(i, dict(w=[w], x0=w[0], y0=w[1], x1=w[2], y1=w[3], b=b, o=o, cy=cy, al=al, eje=_eje([w], al), ymin=cy, ymax=cy))
+
+
 def _faltantes(base, sueltas, V):
     """Renglones que la lectura base no vio y al menos otras dos sí: se agregan en su lugar."""
     por = {}
@@ -513,7 +634,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
     primeras «firmes» deciden qué hay en la hoja, y las que siguen solo ayudan a elegir."""
     V = Voto(P, X)
     pesos = list(pesos or [1.0] * len(lecturas))
-    lecturas = list(lecturas)
+    lecturas = [l if k == red else _sin_dobles(l) for k, l in enumerate(lecturas)]
     firme = [red is None or k < firmes for k in range(len(lecturas))]
     es_red = [k == red for k in range(len(lecturas))]
     i, base = _base([l if f else [] for l, f in zip(lecturas, firme)], V, red)
@@ -535,10 +656,12 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
         r['eje'] = _eje(r['w'], r['al'])
         r['ymin'], r['ymax'] = min(y for _, y in r['eje']), max(y for _, y in r['eje'])
     sueltas = []
+    celdas = _solas(lecturas, base)                              # «16» en la quinta columna de un cuadro: la red no marcó ese renglón, otras dos lo leyeron igual
     for k, ws in enumerate(lecturas[1:], 1):
         grupos = {}
         for w in ws:
-            grupos.setdefault(w[6], []).append(w)
+            if id(w) not in celdas:
+                grupos.setdefault(w[6], []).append(w)
         for v in grupos.values():
             cand = []
             hm = max(1, med([w[3] - w[1] for w in v]))
@@ -567,6 +690,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
                     o = sorted(c, key=lambda j: (-(moda[j] - 1.5 * c[j]), c[j]))
                 base[o[0]]['o'][k].append(w)
     _faltantes(base, sueltas, V)
+    _poner_solas(base, celdas, len(lecturas))
     out, dud, n, cast, corte, fin = [], 0, 0, True, '', True
     for r in base:
         vieron = [k for k, v in enumerate(r['o']) if v]
@@ -636,16 +760,18 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
                 q = nucleo(t).lower().split()
                 ant = q[-1] if q and not re.search(r'[.,;:!?)»”"]$', t) else ''
                 empieza = bool(re.search(r'[.:!?…"“«”»(\-–—]$', t)) or not q
+                if empieza and TERMINA.search(t):
+                    empieza = 2
                 n += len(q)
             ds += d
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
         cf = [c for cs in prob for (t, c, _), k in zip(cs, vieron) if t and firme[k]]      # las lecturas de ayuda, a otro tamaño, suelen venir con confianza cero
         # «xionistas.», el final de «cone-»: un renglón de un solo pedazo, que no está en el diccionario; o lo que dos lecturas vieron igual
-        igual = lambda x: len(nucleo(x[2])) > 2 and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
+        igual = lambda x: bool(len(nucleo(x[2])) > 2 or NUMERO.match(x[2])) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
         sirve = lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
         if buenas < 2 and (not cf or sum(cf) / len(cf) < 72) and not sirve:
             iguales = lambda x: nucleo(x[2]) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2      # «EN CONTEXTO», «J. Vallejo»
-            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else []
+            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else [x for x in lug if NUMERO.match(x[2]) and iguales(x)]
             sal, ds = [x[2] for x in lug], 0
         if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
             q = [nucleo(x) for x in sal if len(nucleo(x)) > 1]
@@ -654,11 +780,89 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
         t = ' '.join(sal)
         if t:
             m = re.search(rf'([{L}]+)-$', t)
-            corte, fin = m.group(1) if m else '', bool(re.search(r'[.:!?…»”")]$', t))
+            corte, fin = m.group(1) if m else '', 2 if TERMINA.search(t) else bool(re.search(r'[.:!?…»”")]$', t))
             out.append(dict(t=t, x0=r['x0'], y0=r['y0'], x1=r['x1'], y1=r['y1'], b=r['b'], d=ds, c=r['y1'] - r['y0'], n=False, l=lug,
                             eje=r.get('eje') or [(r['x0'], (r['y0'] + r['y1']) / 2), (r['x1'], (r['y0'] + r['y1']) / 2)], id=r['w'][0][6] if r['w'] else None))
             dud += ds
+    _cerrar_signos(out)
+    if V.X:
+        _minusculas(out)
+        _puntos(out, V)
     return out, dud, n, V.arreglos, V.pide, V.distintas, V
+
+
+ABREV = set('''etc pág pag págs pags cf cfr vol vols cap caps art arts núm núms num ed eds edit trad trads comp comps coord coords op cit obra loc ejs
+    fig figs dra dres sra sres srta prof lic ing mag aprox máx mín max ibíd ibid íd ídem idem ant post esp ss sig sigs sgte sgtes tít tit ref refs intr
+    introd supl reimp impr univ dept dpto depto inst avda tel ext int séc secc secs seg párr parr inc col cols lám láms anón apud vid circa colab colabs
+    abr mar may jun jul ago sep set sept oct nov dic ene feb hrs kcal dir dirs gral prov res cát cat asoc arg nac rev bol cient adm mod orig vers
+    bibl bibliogr fac psic psicol psiq neurol med educ soc lat gr fr ingl alem ital cast esp port núcl obs nota fols fol'''.split())
+
+
+def _puntos(rs, V):
+    """«un lago. y otros»: después de un punto no sigue una minúscula. Si alguna lectura vio una coma, es una coma; si las demás no vieron nada,
+    es una mota; si todas vieron un punto, una coma mal impresa."""
+    for k, r in enumerate(rs):
+        l = r['l']
+        for j, w in enumerate(l):
+            t = w[2]
+            if not re.search(rf'[{L}][»”"’)]?\.$', t):
+                continue
+            q, i = (r, j + 1) if j + 1 < len(l) else (rs[k + 1], 0) if k + 1 < len(rs) else (None, 0)
+            if q is None or q is not r and not (q['b'] == r['b'] and 0 < q['y0'] - r['y0'] < 2.4 * r['c'] and _sol(q['x0'], q['x1'], r['x0'], r['x1']) > .5 * (q['x1'] - q['x0']) and r['x1'] > q['x1'] - 6 * r['c']):
+                continue
+            s = q['l'][i][2]
+            a, b = nucleo(t).lower(), nucleo(s)
+            if len(a) < 4 or a in ABREV or not a.isalpha() or not re.match(r'^[a-záéíóúüñ]', s) or re.match(r'^\w{1,3}[.)\]]', s) or not b.isalpha() or b != b.lower():
+                continue
+            if V.X.z.get(a, 0) < 3 or not V.X.existe(a) or not (b in 'yoeua' or len(b) > 1 and V.X.z.get(b, 0) >= 3.4):
+                continue
+            fin = [re.search(r'[^\w»”"’)]*$', u).group() for u, _, _ in w[4].get('cs', ()) if nucleo(u).lower()[-4:] == a[-4:]]
+            como = {nucleo(u) for u, _, _ in q['l'][i][4].get('cs', ()) if nucleo(u)}
+            if fin and all('.' in f for f in fin) and como and b not in como:      # el punto es seguro y la que sigue se leyó de varias maneras: «escucha. tuego», «(uego»: «Luego»
+                v = q['l'][i]
+                q['l'][i] = tuple(v[:2]) + (v[2].replace(b, b[:1].upper() + b[1:], 1),) + tuple(v[3:])
+                q['t'] = ' '.join(x[2] for x in q['l'])
+                continue
+            n = ',' if any(',' in f for f in fin) or not any(f == '' for f in fin) else '' if sum(f == '' for f in fin) >= sum('.' in f for f in fin) else ','
+            l[j] = tuple(w[:2]) + (t[:-1] + n,) + tuple(w[3:])
+            r['t'] = ' '.join(x[2] for x in l)
+
+
+def _minusculas(rs):
+    """«tan Inaceptable»: la «i» con el punto empastado parece una «I». En medio de una oración, si alguna lectura la vio minúscula."""
+    for r in rs:
+        l = r['l']
+        for j, w in enumerate(l):
+            a = nucleo(w[2])
+            if j and re.match(r'^I[a-záéíóúñ]{3,}$', a) and re.match(r'^[a-záéíóúñ]+$', l[j - 1][2]) and any(nucleo(u) == 'i' + a[1:] for u, _, _ in w[4].get('cs', ())):
+                l[j] = tuple(w[:2]) + (w[2].replace('I', 'i', 1),) + tuple(w[3:])
+                r['t'] = ' '.join(x[2] for x in l)
+
+
+def _cerrar_signos(rs):
+    """Un «¡» o un «¿» que la red no vio queda solo si más adelante está el que lo cierra."""
+    todo = [(r, j) for r in rs for j in range(len(r['l']))]
+    for k, (r, j) in enumerate(todo):
+        t = r['l'][j][2]
+        for s, abre, cierra in ((ABRE_ADM, '¡', '!'), (ABRE_PRE, '¿', '?')):
+            if s not in t:
+                continue
+            bien, n = False, 0
+            for q, i in todo[k:k + 90]:
+                u = q['l'][i][2]
+                u = u[u.index(s) + 1:] if (q, i) == (r, j) or q is r and i == j else u
+                n += len(u) + 1
+                p = u.find(cierra)
+                if p >= 0:
+                    bien = not re.search(f'[{abre}{s}]', u[:p])
+                    break
+                if re.search(f'[{abre}{s}]', u) or n > 420:
+                    break
+            t = t.replace(s, abre if bien else '')
+        if t != r['l'][j][2]:
+            w = r['l'][j]
+            r['l'][j] = tuple(w[:2]) + (t,) + tuple(w[3:])
+            r['t'] = ' '.join(x[2] for x in r['l'])
 
 
 def en_bloques(rs):
@@ -677,12 +881,15 @@ CONF = [('rn', 'm'), ('m', 'rn'), ('in', 'm'), ('ni', 'm'), ('cl', 'd'), ('d', '
         ('t', 'f'), ('i', 'j'), ('j', 'i'), ('u', 'n'), ('n', 'u'), ('v', 'y'), ('y', 'v'), ('g', 'q'), ('q', 'g'), ('h', 'fi'), ('n', 'fi'),
         ('ii', 'n'), ('ii', 'u'), ('r', 'n'), ('n', 'r'), ('a', 'o'), ('o', 'a'), ('s', 'a'), ('í', 'f'), ('f', 'í'), ('i', 'r'), ('r', 'i'),
         ('t', 'i'), ('i', 't'), ('ti', 'u'), ('l', 'f'), ('f', 'l'), ('vv', 'w'), ('nn', 'm'), ('m', 'nn'), ('im', 'un'), ('un', 'im'),
-        ('ri', 'n'), ('n', 'ri'), ('tr', 'u'), ('ll', 'u'), ('íl', 'ñ'), ('fl', 'ñ'), ('ff', 'ñ'), ('h', 'fl'), ('1', 'l'), ('1', 'i'), ('0', 'o'),
+        ('t', 'r'), ('r', 't'), ('ri', 'n'), ('n', 'ri'), ('tr', 'u'), ('ll', 'u'), ('íl', 'ñ'), ('fl', 'ñ'), ('ff', 'ñ'), ('h', 'fl'), ('1', 'l'), ('1', 'i'), ('0', 'o'),
         ('5', 's'), ('8', 'a'), ('6', 'ó'), ('é', 'e'), ('ç', 'e'), ('u', 'ti'), ('u', 'li'), ('y', 'g'), ('p', 'g'), ('z', 'r'), ('x', 'n')]
 CORTAS_SP = set('''a e o y u el la lo los las un una de del al en con por sin su sus se que qué no ni si es son fue más muy ya le les nos
     me mi tu te ha han hay era este esta esto ese esa eso como cuando para pero sobre entre desde hasta todo toda todos todas otro otra
     cada según ser está están'''.split())
-ACENTOS = str.maketrans('áéíóúüàèìòùâêîôûäëïö', 'aeiouuaeiouaeiouaeio')
+PREFIJOS = set('semi mini maxi pre post pos sub super re des in im co ex vice cuasi neo proto pseudo seudo tele tri bi uni ultra archi mega nano eco geo agro psico neuro socio auto inter sobre contra anti multi pluri macro micro super ultra extra intra infra trans meta video audio radio foto hetero homo mono poli semi hiper hipo etno electro cardio foro euro bien medio'.split())
+ACENTOS = str.maketrans('áéíóúüàèìòùâêîôûäëïöãõçÁÉÍÓÚÜÀÈÌÒÙÂÊÎÔÛÄËÏÖÃÕÇ', 'aeiouuaeiouaeiouaeioaocAEIOUUAEIOUAEIOUAEIOAOC')
+ESDRUJULA = re.compile('[áéíóú][a-zñ]{1,3}(?:[iu][a-z]{1,2})?[aoe]s?$|[áéíóú]n$')
+DE_AFUERA = re.compile('[àèìòùâêîôûëïãõçÀÈÌÒÙÂÊÎÔÛËÏÃÕÇ]')
 
 
 class Lexico:
@@ -701,14 +908,17 @@ class Lexico:
             if self.z.get(w, 0) < 2.6:
                 self.z[w] = 2.6
         self.esq = {}
+        orden = lambda w: (self.z[w], bool(re.search('[áéíóúü]', w)) - bool(DE_AFUERA.search(w)), w)      # a igual uso, la que lleva tilde: «edípica»
         for w, z in self.z.items():
             if len(w) >= 3 and z >= 2.0 and (z >= 3.2 or P.conocida(w) or w in self.v):
                 k = w.translate(ACENTOS)
-                if k not in self.esq or z > self.z[self.esq[k]]:
+                if k not in self.esq or orden(w) > orden(self.esq[k]):
                     self.esq[k] = w
         with gzip.open(os.path.join(os.path.dirname(__file__), 'tildes.json.gz'), 'rt', encoding='utf-8') as f:
             self.til = json.load(f)                                      # palabras que en los textos digitales van siempre con tilde
         self.til.update(titulo='título')
+        with gzip.open(os.path.join(os.path.dirname(__file__), 'nombres.json.gz'), 'rt', encoding='utf-8') as f:
+            self.nombres = set(json.load(f))                             # apellidos y lugares que se repiten en los textos digitales y en los títulos
         for w in NOMBRES:
             self.til.pop(w, None)
         self.dic = {}
@@ -718,9 +928,15 @@ class Lexico:
                 for i in range(len(k)):
                     self.vec.setdefault(k[:i] + k[i + 1:], set()).add(k)
         self.cache = {}
+        self.pegadas = dict(lus='los', loque='lo que', losque='los que', laque='la que', lasque='las que', alque='al que', delque='del que')      # «dela», «loque»
+        for a in 'de en por con que y se no si'.split():
+            for b in 'el la lo los las que se un una su sus'.split():
+                j = a + b
+                if len(j) > 2 and not self.es(j) and self.z.get(j, 0) < 3.7 and j not in self.v:
+                    self.pegadas.setdefault(j, a + ' ' + b)
 
     def existe(self, w):
-        return self.P.conocida(w) or w.lower() in self.v
+        return self.P.conocida(w) or w.lower() in self.v or w in self.nombres
 
     def es(self, w):
         """¿Está en el diccionario de castellano?"""
@@ -732,6 +948,16 @@ class Lexico:
                 r = True
             self.dic[w] = r
         return r
+
+    def de_afuera(self, w):
+        """¿No es de castellano, con tildes o sin ellas?"""
+        k = w.lower().translate(ACENTOS)
+        b = self.esq.get(k) or k
+        if DE_AFUERA.search(b):
+            return True
+        if b in self.v and ESDRUJULA.search(b):                  # «autoerótica»: está en los textos digitales
+            return False
+        return not self.es(k) and not self.es(b) and not self.es(w.lower()) and (b == k or self.z.get(b, 0) < 3.5)
 
     def _forma(self, de, a):
         if de.isupper() and len(de) > 1:
@@ -746,12 +972,16 @@ class Lexico:
         return self.cache[k]
 
     def _nucleo(self, c, firme):
-        if len(c) < 3:
+        if len(c) < 3 or c in self.nombres:
             return c
         if c.lower() in VIEJAS or UIDO.fullmatch(c.lower()):
             return c
         if c.lower() in NUNCA:
             return self._forma(c, NUNCA[c.lower()])
+        if c.lower() in FRAGMENTOS and c.lower() not in self.pegadas:
+            return c
+        if c.lower() in self.pegadas and not c.isupper():
+            return self._forma(c, self.pegadas[c.lower()])
         if re.search(r'[a-záéíóúñ]I(?=[a-záéíóúñ]|$)', c):               # «VictorIa»
             for q in 'il':
                 d = re.sub(r'(?<=[a-záéíóúñ])I(?=[a-záéíóúñ]|$)', q, c)
@@ -766,12 +996,25 @@ class Lexico:
         if c.isalpha() and len(x) >= 4 and not c.isupper():
             k = x.translate(ACENTOS)
             b = self.esq.get(k)
-            if k != x and not self.es(x) and (self.es(k) or b == k):      # «casí»: le sobra
+            if re.search('[äöü]', x) and self.z.get(b or k, 0) < 3.5 or DE_AFUERA.search(x) and (x in self.v or self.de_afuera(c)):      # «nachträglich»: alemán
+                return c
+            if DE_AFUERA.search(x) and b and (self.es(b) and self.z[b] >= 3 or b in self.v and ESDRUJULA.search(b)):      # «tambièn»
+                return self._forma(c, b)
+            if k != x and not self.es(x) and (self.es(k) or b == k) and not (GRIEGA.search(x) and not self.es(k)):      # «casí»: le sobra
                 return self._forma(c, k)
             if k == x and b and b != x and self.z[b] >= 2.6 and c.islower() and not self.es(x) and self.es(b) and self.z.get(x, 0) < self.z[b] - .5:
                 return self._forma(c, b)
+        if c.islower() and c.isalpha() and 3 <= len(x) <= 14 and not self.es(x) and x not in self.v and self.z.get(x, 0) < (3.7 if len(x) == 3 else 2.6):
+            y = self._confundida(x)                                      # «desco» figura en las listas de otro idioma, pero acá es «deseo»
+            if y:
+                return y
         if self.existe(c):
             return c
+        if c[:1].isupper() and c[1:].islower() and len(c) >= 6:
+            y = self._apellido(c)
+            if y:
+                return y
+        nombre = firme and c[:1].isupper() and c[1:].islower() and 3 < len(c) < 9      # un nombre que todos leyeron igual no se cambia por una palabra que además lleva otra tilde («Panecio», «Pareció»)
         letras = c.isalpha()
         if letras:
             b = self.esq.get(x.translate(ACENTOS)) or ('ñ' in x and self.esq.get(x.translate(ACENTOS).replace('ñ', 'n')))
@@ -789,6 +1032,8 @@ class Lexico:
                     if a in 'aoes' and b in 'aoes' and i >= len(x) - 2:   # «eugenésica» y «eugenésico»: otra forma, no un error
                         break
                     y = self.esq.get((x[:i] + b + x[i + len(a):]).translate(ACENTOS))
+                    if nombre and (len(x) < 6 or y != x[:i] + b + x[i + len(a):]):
+                        y = None
                     if y and self.z[y] >= (2.6 if len(x) >= 7 else 3.0) and self.z[y] > bz and len(y) >= 4:
                         best, bz = y, self.z[y]
                     i = x.find(a, i + 1)
@@ -798,7 +1043,7 @@ class Lexico:
             for i in range(1, len(x)):
                 a, b = x[:i], x[i:]
                 if (a in CORTAS_SP and self.z.get(b, 0) >= 3.6 and len(b) >= 4) or (b in CORTAS_SP and len(b) >= 2 and self.z.get(a, 0) >= 3.6 and len(a) >= 4):
-                    return self._forma(c, a) + ' ' + b
+                    return self.nucleo(self._forma(c, a), True) + ' ' + self.nucleo(b, True)
         if letras and not firme and len(x) >= 8 and not c[:1].isupper():     # un apellido no se cambia por una palabra parecida
             s = x.translate(ACENTOS)
             cand = set(self.vec.get(s, ()))
@@ -811,7 +1056,72 @@ class Lexico:
                 q = max(cand, key=lambda k: self.z[self.esq[k]])
                 if q[:len(s) - 2] != s[:len(s) - 2]:                      # si solo cambia el final puede ser otra forma de la palabra
                     return self._forma(c, self.esq[q])
+        if letras and len(x) >= 8:
+            v = self.partir(x)
+            if v and not (c[:1].isupper() and len(v) < 3):
+                return ' '.join([self._forma(c, v[0])] + v[1:])
         return c
+
+    def _apellido(self, c):
+        """«Bleichrnar» → «Bleichmar»: el único apellido conocido que se dibuja casi igual."""
+        y, ig = set(), [('rn', 'm'), ('m', 'rn'), ('h', 'b'), ('b', 'h'), ('u', 'n'), ('n', 'u'), ('i', 'l'), ('l', 'i'), ('c', 'e'), ('e', 'c'), ('l', 'f'), ('cl', 'd')]
+        for a, b in ig + (CONF if len(c) >= 8 else []):
+            if a in 'aoe' and b in 'aoe' and len(c) < 10:        # «Longley» y «Langley» son dos apellidos
+                continue
+            i = c.find(a, 1)
+            while i >= 1:
+                if a in 'aoes' and b in 'aoes' and i >= len(c) - 2:
+                    break
+                d = c[:i] + b + c[i + len(a):]
+                if d in self.nombres:
+                    y.add(d)
+                i = c.find(a, i + 1)
+        return y.pop() if len(y) == 1 else None
+
+    def _confundida(self, x):
+        """La palabra muy usada que se dibuja casi igual que una que casi no se usa."""
+        if x in FRAGMENTOS or x in OTRAS_LENGUAS:
+            return None
+        m, mz = None, max(5.4 if len(x) == 3 else 4.2, self.z.get(x, 0) + 1.7)
+        for a, b in (('c', 'e'), ('e', 'c'), ('l', 'i'), ('i', 'l'), ('rn', 'm'), ('m', 'rn'), ('u', 'n'), ('n', 'u'), ('h', 'b'), ('b', 'h'), ('f', 't'), ('t', 'f'), ('o', 'c'), ('c', 'o'), ('i', 't'), ('t', 'i'), ('l', 't'), ('t', 'l')):
+            i = x.find(a)
+            while i >= 0:
+                y = x[:i] + b + x[i + len(a):]
+                y = y if self.es(y) else self.esq.get(y.translate(ACENTOS))
+                if y and y != x and self.z.get(y, 0) >= mz and self.es(y):
+                    m, mz = y, self.z[y]
+                i = x.find(a, i + 1)
+        return m
+
+    def partir(self, x):
+        """Varias palabras pegadas («elnúmeroirracional»): el reparto más verosímil, si todas son palabras usuales. None: no lo es."""
+        n = len(x)
+        mejor = [(0.0, None)] + [(-1e9, None)] * n
+        for j in range(1, n + 1):
+            for i in range(max(0, j - 18), j):
+                w = x[i:j]
+                z = self.z.get(w, 0)
+                if w in CORTAS_SP or len(w) >= 4 and z >= (4.2 if len(w) == 4 else 3.9 if len(w) < 7 else 3.6 if len(w) == 7 else 3.0):
+                    s = mejor[i][0] + max(z, 3.0) - 9
+                    if s > mejor[j][0]:
+                        mejor[j] = (s, i)
+        if mejor[n][1] is None:
+            return None
+        v, j = [], n
+        while j:
+            i = mejor[j][1]
+            v.insert(0, x[i:j])
+            j = i
+        largas = [w for w in v if w not in CORTAS_SP]
+        if not 2 <= len(v) <= 7 or not largas or max(map(len, largas)) < 5:
+            return None
+        if len(largas) == len(v) and (min(self.z[w] for w in v) < 4.3 or min(map(len, v)) < 5 or v[0] in PREFIJOS):
+            return None
+        if sum(len(w) for w in v if len(w) >= 4) < .66 * n or any(len(w) == 1 and not (0 < i < len(v) - 1 and len(v[i - 1]) >= 4 and len(v[i + 1]) >= 4) for i, w in enumerate(v)):
+            return None                                          # «simultánenmence» no es «si multa ni a»
+        if any(x.startswith(p) and len(x) - len(p) >= 4 and self.existe(x[len(p):]) for p in PREFIJOS) or any(sentido.sigue(a, b) < -.3 for a, b in zip(v, v[1:])):
+            return None                                          # «semisalvajes», «minitrabajos»
+        return v
 
     def ficha(self, t, firme=False):
         """Una ficha con sus signos: («(déseo,» → «(deseo,», si cambió)."""

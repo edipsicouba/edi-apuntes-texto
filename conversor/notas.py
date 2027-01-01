@@ -18,8 +18,8 @@ ABRE_MIN = re.compile(rf'^[{CIFRA}]{{1,3}}\s+[a-záéíóúüñ]')    # o una mi
 
 
 def propio(t):
-    """«12» → los mismos números, como cifras voladas."""
-    return ''.join(chr(CERO + (10 if c == '*' else int(c))) for c in t)
+    """«12» → los mismos números, como cifras voladas; las comas de «2,8» quedan."""
+    return ''.join(chr(CERO + (10 if c == '*' else int(c))) if c == '*' or c.isdigit() else c for c in t)
 
 
 def visible(t):
@@ -34,7 +34,8 @@ def numero(t):
 # ---------------------------------------------------------------- en la imagen
 def buscar(t, base, alto):
     """t: tira gris de un renglón enderezado; base: fila de la línea de base; alto: el de una mayúscula, en píxeles. Devuelve
-    [(x0, x1, y0, y1, abre el renglón, tiene un signo después, las cifras)]."""
+    [(x0, x1, y0, y1, abre el renglón, tiene un signo después, las cifras, los que siguen)]; los que siguen, en «², ⁸,»: ([(signo, caja de cada
+    número)], si queda una coma al final, caja de todo), o None."""
     import cv2
     um, _ = cv2.threshold(t, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
     tinta = (t < um).astype(np.uint8)
@@ -45,6 +46,8 @@ def buscar(t, base, alto):
     for p in [p for p in piezas if p[1] + p[3] <= tope]:
         x, y, w, h, s = p
         for q in alta[-3:][::-1]:
+            if x >= q[0] + q[2] and y > q[1] + .6 * q[3] and y + h > q[1] + q[3] + .05 * alto and q[3] >= .4 * alto:      # la coma, pegada al número
+                continue
             if x - (q[0] + q[2]) <= 2 and max(y, q[1]) - min(y + h, q[1] + q[3]) <= 3 and max(x + w, q[0] + q[2]) - q[0] <= .8 * alto:
                 q[4] += s
                 q[2], q[3] = max(x + w, q[0] + q[2]) - q[0], max(y + h, q[1] + q[3]) - min(y, q[1])
@@ -53,14 +56,40 @@ def buscar(t, base, alto):
         else:
             alta.append(list(p))
     piezas = sorted([tuple(p) for p in alta] + [p for p in piezas if p[1] + p[3] > tope])
-    piezas = [p for p in piezas if p[4] >= 6 and p[3] >= 3]
+    piezas = [p for p in piezas if p[4] >= 6 and p[3] >= 3 and not (p[1] <= 1 and p[1] + p[3] <= base - .95 * alto)]      # restos del renglón de arriba, no
     if not piezas:
         return []
     def volada(p):
         x, y, w, h, s = p
         return (y + h <= base - .27 * alto and .4 * alto <= h <= .92 * alto and .07 * alto <= w <= .85 * alto and y <= base - .72 * alto and
                 s >= .16 * w * h and not tinta[y + h + 1:int(base + .1 * alto), x + 1:max(x + 2, x + w - 1)].mean() > .06)
-    v, out, i = [volada(p) for p in piezas], [], 0
+    def entre(p):                                                # la coma o el guion, también levantados, entre dos números: «², ⁸», «³⁻⁵»
+        x, y, w, h, s = p
+        if .2 * alto <= w <= .6 * alto and h <= .2 * alto and w > 1.5 * h and base - .85 * alto <= y + h / 2 <= base - .35 * alto:
+            return '-'
+        return ',' if w <= .34 * alto and h <= .48 * alto and y >= base - .8 * alto and base - .62 * alto <= y + h <= base - .08 * alto else ''
+    caja = lambda g: (min(p[0] for p in g), max(p[0] + p[2] for p in g), min(p[1] for p in g), max(p[1] + p[3] for p in g))
+    puntos = [q for q in piezas if q[3] <= .3 * alto and q[2] <= .34 * alto and abs(q[1] + q[3] - base) <= .13 * alto]
+    def sin_punto(p):                                            # el de un «?» en cursiva queda abajo, corrido: no es un 2
+        x, y, w, h, s = p
+        return not any(q[1] >= y + h and min(x + w, q[0] + q[2]) - max(x, q[0]) >= .5 * q[2] and q[0] + q[2] / 2 < x + .75 * w for q in puntos)
+    v, out, i = [volada(p) and sin_punto(p) for p in piezas], [], 0
+    # el que está apenas levantado, chico, entre letras que sí apoyan: «lado¹¹», «ellas."¹²»
+    for a, p in enumerate(piezas):
+        x, y, w, h, s = p
+        if v[a] or a < 2 or x - max(q[0] + q[2] for q in piezas[:a]) > .6 * alto or not (base - .27 * alto < y + h <= base - .12 * alto and .5 * alto <= h <= .76 * alto and .1 * alto <= w <= .7 * alto and y <= base - .78 * alto and s >= .2 * w * h):
+            continue
+        apoyo = sorted(q[1] + q[3] for q in piezas[max(0, a - 6):a] + piezas[a + 1:a + 7] if q[3] >= .5 * alto and not v[piezas.index(q)] and abs(q[1] + q[3] - base) < .3 * alto)
+        if len(apoyo) >= 3 and apoyo[len(apoyo) // 2] - (y + h) >= .14 * alto and not tinta[y + h + 1:int(base + .1 * alto), x + 1:max(x + 2, x + w - 1)].mean() > .06:
+            v[a] = 2 if sin_punto(p) else False
+    k = 1                                                        # el numerito que abre una nota suele estar apenas levantado, y a veces roto: «² Cf. Ernest Jones»
+    while k < len(piezas) and piezas[k][0] - caja(piezas[:k])[1] < .2 * alto:
+        k += 1
+    x0, x1, y0, y1 = caja([p for p in piezas[:k] if p[3] >= .16 * alto or p[2] >= .25 * alto] or piezas[:k])
+    if k < len(piezas) and not any(v[:k]) and x0 < 3 * alto and .08 * alto < x1 - x0 < 1.3 * alto and .45 * alto <= y1 - y0 <= .84 * alto and \
+            base - 1.3 * alto <= y0 <= base - .62 * alto and y1 <= base - .06 * alto and .22 * alto <= piezas[k][0] - x1 <= 2.5 * alto:
+        out.append((x0, x1, y0, y1, True, False, [(x0, x1)], None))
+        i = k
     while i < len(piezas):
         if not v[i]:
             i += 1
@@ -71,8 +100,28 @@ def buscar(t, base, alto):
         while i < j and piezas[i][3] < .74 * max(p[3] for p in piezas[i:j + 1]):   # una comilla antes del número
             i += 1
         g = piezas[i:j + 1]
-        x0, x1 = g[0][0], max(p[0] + p[2] for p in g)
-        y0, y1 = min(p[1] for p in g), max(p[1] + p[3] for p in g)
+        x0, x1, y0, y1 = caja(g)
+        sigue, cola, fin, k = [], False, x1, j + 1
+        while k < len(piezas) and entre(piezas[k]) and piezas[k][0] - fin < .34 * alto:
+            s, a = entre(piezas[k]), k + 1
+            if a < len(piezas) and v[a] and piezas[a][0] - (piezas[k][0] + piezas[k][2]) < .75 * alto:
+                b = a
+                while b + 1 < len(piezas) and v[b + 1] and piezas[b + 1][0] - (piezas[b][0] + piezas[b][2]) < .3 * alto and b - a < 2:
+                    b += 1
+                sigue.append((s, caja(piezas[a:b + 1])))
+                fin, k = sigue[-1][1][1], b + 1
+                continue
+            cola = s == ','
+            fin, k = (piezas[k][0] + piezas[k][2], k + 1) if cola else (fin, k)
+            break
+        if sigue or cola:
+            izq = [x0 - (p[0] + p[2]) for p in piezas[:i] if p[0] + p[2] / 2 < x0]
+            der = [p[0] - fin for p in piezas[k:] if p[0] + p[2] / 2 > fin]
+            if izq and min(izq) < .55 * alto and (not der or min(der) > .24 * alto):
+                todo = [(x0, x1, y0, y1)] + [q for _, q in sigue]
+                out.append((x0, x1, y0, y1, False, False, [], (sigue, cola, (x0, fin, min(q[2] for q in todo), max([q[3] for q in todo] + ([piezas[k - 1][1] + piezas[k - 1][3]] if cola else []))))))
+                i = k
+                continue
         otras = [p for k, p in enumerate(piezas) if not i <= k <= j]
         izq = [x0 - (p[0] + p[2]) for p in otras if p[0] + p[2] / 2 < x0]
         der = sorted((p[0] - x1, p) for p in otras if p[0] + p[2] / 2 > x1)
@@ -87,8 +136,13 @@ def buscar(t, base, alto):
             suelta = not der or der[0][0] > (.2 if abre else .24) * alto
         if not suelta or not (pega or abre and der and der[0][0] < 2.5 * alto):
             continue
-        out.append((x0, x1, y0, y1, bool(abre), signo, [(p[0], p[0] + p[2]) for p in g]))
+        out.append((x0, x1, y0, y1, bool(abre), signo, [(p[0], p[0] + p[2]) for p in g], None))
     return out
+
+
+def bajito(m, base, alto):
+    """¿Apenas levantado? (Solo vale si se lee sin dudas.)"""
+    return m[3] > base - .27 * alto
 
 
 def recorte(t, m, base, alto, copias=3):
@@ -151,6 +205,8 @@ def poner(rs, marcas, altura):
                 t = u.group(1) + u.group(2) + v.group(3)         # lo que sobra es un resto del numerito
             s = re.search(r'[.,;:)\]]$', t) if m['signo'] else None
             r['l'][j] = (x0, x1, t[:s.start()] + c + t[s.start():] if s else t + c, *k)
+            while j + 1 < len(r['l']) and not re.search(r'\w', r['l'][j + 1][2]) and r['l'][j + 1][0] > m['x0'] - .2 * m['al'] and r['l'][j + 1][1] < m['x1'] + .2 * m['al']:
+                del r['l'][j + 1]                                # lo que quedó del número tapado: «años¹⁵ - y»
         r['t'] = ' '.join(x[2] for x in r['l'])
         n += 1
     return n

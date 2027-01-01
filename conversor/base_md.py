@@ -32,7 +32,7 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, hojas, notas, rasgos, red, sentido, simbolos, subrayado, tablas, tercero
+from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, hojas, notas, rasgos, red, repaso, sentido, simbolos, subrayado, tablas, tercero
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
@@ -103,7 +103,7 @@ class Palabras:
     def _conocida(self, w, x):
         if w in ('AE', 'GW', 'SE'):                              # las Obras completas de Freud, como las cita Amorrortu
             return True
-        if x in self.SOSPECHOSAS:
+        if x in self.SOSPECHOSAS or x in consenso.FRAGMENTOS:
             return False
         if len(x) <= 3:
             return x in self.cortas or bool(re.fullmatch(r'[ivxlcdm]+', x) and w.isupper())
@@ -930,12 +930,17 @@ def _cajas(p):
     return tablas.recuadros(*subrayado._horizontales(p)) if len(p.read_contents() or b'') < 3e6 else []
 
 
-def _con_tablas(p, base, repetidas=frozenset()):
-    """Saca de la página los cuadros y las columnas y deja en su lugar un carácter por cada uno: (bloques, [tabla])."""
-    if p.rotation or not base:
-        return base, []
-    hor, ver = subrayado._horizontales(p) if len(p.read_contents() or b'') < 3e6 else ([], [])
-    base, tabs, alto = _trozos(p, base), [], p.rect.height
+def _con_tablas(p, base, repetidas=frozenset(), hoja=None):
+    """Saca de la página los cuadros y las columnas y deja en su lugar un carácter por cada uno: (bloques, [tabla]). «hoja»: en un escaneo,
+    dict(hor, ver, subs, alto, celda) con las rayas medidas en la imagen y cómo se arma una celda (ver «cuadros_de_escaneo»)."""
+    tabs = []
+    if hoja:
+        hor, ver, subs, alto = hoja['hor'], hoja['ver'], hoja['subs'], hoja['alto']
+    else:
+        if p.rotation or not base:
+            return base, []
+        hor, ver = subrayado._horizontales(p) if len(p.read_contents() or b'') < 3e6 else ([], [])
+        base, subs, alto = _trozos(p, base), _subrayas(p), p.rect.height
     fijas = set()                                                # encabezados, pies y números de página
     for b in base:
         for l in b['lines']:
@@ -952,7 +957,8 @@ def _con_tablas(p, base, repetidas=frozenset()):
             else:
                 out.append([l])
         return [l for f in out for l in sorted(f, key=lambda l: l['bbox'][0])]
-    armar_celda = lambda ls: _juntar_celda(parrafos(_doble(bloques(p, False, bs=[dict(type=0, lines=por_altura(ls))])), 10.0)[0]) if ls else []
+    arma = hoja['celda'] if hoja else lambda ls: parrafos(_doble(bloques(p, False, bs=[dict(type=0, lines=ls)])), 10.0)[0]
+    armar_celda = lambda ls: _juntar_celda(arma(por_altura(ls))) if ls else []
 
     def negra(ps):
         v = [int(c) for q in ps for w, c, _ in q.get('it') or () if cursiva.nuc(w)]
@@ -965,10 +971,14 @@ def _con_tablas(p, base, repetidas=frozenset()):
         tabs.append(dict(tipo=tipo, caja=caja, filas=celdas, **mas))
         return _poner_tabla(base, len(tabs) - 1, caja, fuera)
 
-    dibujados = tablas.con_lineas(hor, ver, _subrayas(p))
-    _cortar_en_rayas(p, base, dibujados)
-    for t in tablas.de_reglas(hor, _subrayas(p), base, [cu.caja for cu in dibujados]):
-        base = poner('cuadro', t['caja'], t['filas'], t['fuera'], titulo=t['titulo'])
+    dibujados = tablas.con_lineas(hor, ver, subs)
+    if hoja:                                                     # el borde de una franja sombreada no hace un cuadro aparte del resto de sus rayas
+        siguen = lambda cu: sum(abs(h[0] - cu.caja[0]) < 6 and abs(h[1] - cu.caja[2]) < 6 and not cu.caja[1] - 3 < h[2] < cu.caja[3] + 3 for h in hor)
+        dibujados = [cu for cu in dibujados if not (cu.ny < 3 and siguen(cu) >= 2)]
+    else:
+        _cortar_en_rayas(p, base, dibujados)
+    for t in tablas.de_reglas(hor, subs, base, [cu.caja for cu in dibujados]):
+        base = poner('cuadro', t['caja'], _filas_torcidas(t['filas']) if hoja else t['filas'], t['fuera'], titulo=t['titulo'])
     for cu in dibujados:
         dentro = {k: [(l, q) for l, q in v if id(l) not in fijas] for k, v in tablas.repartir(base, cu).items() if k is not None}
         ifi = sorted({i for i, _ in dentro if dentro[i, _]})
@@ -1004,14 +1014,189 @@ def _con_tablas(p, base, repetidas=frozenset()):
         filas = []
         for i in ifi:
             filas += tablas.subfilas([celda(i, g) for g in grupos])
-        base = poner('cuadro', cu.caja, filas, {id(l) for v in dentro.values() for l, _ in v})
+        base = poner('cuadro', cu.caja, _numeros_limpios(filas) if hoja else filas, {id(l) for v in dentro.values() for l, _ in v})
     ls = [o for b in base for l in b['lines'] if id(l) not in fijas and not l.get('celda') and not l.get('form') and l['dir'][0] > .99 for o in [tablas.pedazo(l)] if o and not tablas.CARACTER.search(o['t'])]
     con_formula = [(l['bbox'][1], l['bbox'][3]) for b in base for l in b['lines'] if l.get('form')]
     if con_formula:                                              # los renglones con una fórmula no arman columnas
         ls = [o for o in ls if not any(a < o['y'] < b for a, b in con_formula)]
     for t in tablas.sin_lineas(ls):
-        base = poner(t['tipo'], t['caja'], t['filas'], {id(l) for f in t['filas'] for c in f for l in c}, **({'llega': t['llega']} if 'llega' in t else {}))
+        base = poner(t['tipo'], t['caja'], _filas_torcidas(t['filas']) if hoja else t['filas'], {id(l) for f in t['filas'] for c in f for l in c}, **({'llega': t['llega']} if 'llega' in t else {}))
     return base, tabs
+
+
+NUMERICA = re.compile(r'[(<>=±+\-–−]?\d+(?:[.,:]\d+)*(?:[-–—/]\d+(?:[.,:]\d+)*)?%?[)*]*')
+
+
+def _numeros_limpios(filas):
+    """Las celdas de números de un cuadro escaneado: la mota leída como viñeta o punto, el número leído dos veces."""
+    def palabras_de(c):
+        return [s['w'] for l in c for s in l['spans'] if s.get('w')]
+
+    def cambiar(c, f):
+        out = []
+        for l in c:
+            sp = [dict(s, w=w, text=w[2] + ' ') for s in l['spans'] for w in [f(s.get('w'))] if w]
+            if sp:
+                out.append(dict(l, spans=sp, bbox=(sp[0]['bbox'][0], l['bbox'][1], sp[-1]['bbox'][2], l['bbox'][3])))
+        return out
+    filas = [list(f) for f in filas]
+    for f in filas:
+        for j, c in enumerate(f):
+            ws = palabras_de(c)
+            num = [w for w in ws if NUMERICA.fullmatch(w[2].strip('.,;·\'"'))]
+            if not num or any(w not in num and re.search(r'\w', w[2]) for w in ws):
+                continue
+            vistos = []
+
+            def queda(w):
+                if w is None or w not in num:
+                    return None
+                if any(v[2] == w[2] and min(v[1], w[1]) - max(v[0], w[0]) > .4 * (w[1] - w[0]) for v in vistos):
+                    return None
+                vistos.append(w)
+                return w
+            if len(ws) > len(num) or len(num) > 1:
+                f[j] = cambiar(c, queda)
+    for j in range(max(map(len, filas), default=0)):             # el punto del final, si en la columna casi ninguno lo lleva
+        col = [(f, palabras_de(f[j])) for f in filas if j < len(f) and f[j]]
+        col = [(f, ws) for f, ws in col if len(ws) == 1 and NUMERICA.fullmatch(ws[0][2].strip('.,;·\'"'))]
+        con = [f for f, ws in col if re.search(r'[.,;·\'"]$', ws[0][2])]
+        if con and len(con) <= .3 * len(col):
+            for f in con:
+                f[j] = cambiar(f[j], lambda w: w and w[:2] + (w[2].rstrip('.,;·\'"'),) + tuple(w[3:]))
+    return filas
+
+
+def _filas_torcidas(filas):
+    """Las filas de un cuadro escaneado que quedaron en dos porque la hoja no es del todo plana: no comparten ninguna columna y están a menos de
+    media fila."""
+    filas = _numeros_limpios(filas)
+    alto = lambda f: [l['spans'][0]['origin'][1] for c in f for l in c]
+    ys = [sorted(v)[len(v) // 2] if v else None for v in map(alto, filas)]
+    paso = sorted(b - a for a, b in zip([y for y in ys if y is not None], [y for y in ys if y is not None][1:]) if b - a > 0)
+    if len(paso) < 4:
+        return filas
+    paso = paso[int(.6 * len(paso))]
+    out, oy = [], []
+    for f, y in zip(filas, ys):
+        if out and y is not None and oy[-1] is not None and len(out[-1]) == len(f) and y - oy[-1] < .62 * paso and not any(a and b for a, b in zip(out[-1], f)):
+            out[-1] = [a or b for a, b in zip(out[-1], f)]
+            oy[-1] = (oy[-1] + y) / 2
+        else:
+            out.append(f)
+            oy.append(y)
+    return out
+
+
+def cuadros_de_escaneo(q, vista=None):
+    """Una hoja escaneada con cuadros: las rayas que se midieron en la imagen y los renglones, enderezados, pasan por las mismas reglas que los
+    cuadros de un PDF digital. Cambia los bloques de la hoja y deja las tablas en q['tab']."""
+    ray = q.get('rayas') or {}
+    rs = [r for b in q['bs'] for r in b if r.get('l')]
+    if len(rs) < 3 or len(ray.get('h') or ()) < 2:
+        return
+    for r in rs:
+        if not r.get('eje'):
+            r['eje'] = [(r['x0'], (r['y0'] + r['y1']) / 2), (r['x1'], (r['y0'] + r['y1']) / 2)]
+    zs = sorted(r.get('tam') or r['c'] for r in rs)
+    z = max(3.0, zs[len(zs) // 2])
+    alt = consenso._altura
+    pend = sorted((alt(r['eje'], r['x1']) - alt(r['eje'], r['x0'])) / (r['x1'] - r['x0']) for r in rs if r['x1'] - r['x0'] > 12 * z)
+    a = pend[len(pend) // 2] if len(pend) >= 3 else 0.0          # lo torcida que está la hoja
+    cx, cy = q['ancho'] / 2, q['alto'] / 2
+    X, Y = lambda x, y: x + a * (y - cy), lambda x, y: y - a * (x - cx)
+
+    def unir(v, hueco):                                          # las rayas cortadas por la fotocopia
+        out = []
+        for m, d, h, g in sorted(v, key=lambda t: (round(t[0] / 3), t[1])):
+            o = next((o for o in out[-12:] if abs(o[0] - m) < .32 * z and d - o[2] < hueco and h > o[1] - 2), None)
+            if o:
+                o[0] = (o[0] * (o[2] - o[1]) + m * (h - d)) / max(1e-6, o[2] - o[1] + h - d)
+                o[1], o[2], o[3] = min(o[1], d), max(o[2], h), max(o[3], g)
+            else:
+                out.append([m, d, h, g])
+        return out
+    H = unir([((Y(x0, ya) + Y(x1, yb)) / 2, X(x0, ya), X(x1, yb), g) for x0, x1, ya, yb, g in ray['h'] if g < .8 * z], 1.6 * z)
+    V = unir([((X(xa, y0) + X(xb, y1)) / 2, Y(xa, y0), Y(xb, y1), g) for xa, xb, y0, y1, g in ray.get('v') or () if g < .8 * z], 1.2 * z)
+    # las puntas de las rayas de un mismo cuadro no caen justo en el mismo lugar
+    for k in (1, 2):
+        ult = None
+        for h in sorted((h for h in H if h[2] - h[1] > 8 * z), key=lambda h: h[k]):
+            if ult and h[k] - ult[0] < .8 * z:
+                h[k] = ult[1]
+            ult = (h[k], h[k]) if not ult or h[k] - ult[0] >= .8 * z else (h[k], ult[1])
+    hor, ver = [(d - .25 * z, h + .25 * z, m, g) for m, d, h, g in H], [(m, d - .25 * z, h + .25 * z) for m, d, h, g in V]
+    base, subs = [], []
+    for b in q['bs']:
+        ls = []
+        for r in b:
+            if not r.get('l'):
+                ls.append(dict(spans=[dict(text=r['t'], size=z, font='', flags=0, origin=(r['x0'], r['y1']), bbox=(r['x0'], r['y0'], r['x1'], r['y1']))], dir=(1.0, 0.0), bbox=(r['x0'], r['y0'], r['x1'], r['y1']), r=r, de=r))
+                continue
+            zr, grupos = r.get('tam') or r['c'], [[]]
+            zr = z if .6 * z < zr < 1.6 * z else zr
+            for w in r['l']:
+                y = alt(r['eje'], (w[0] + w[1]) / 2)
+                x0, x1, y = X(w[0], y), X(w[1], y), Y((w[0] + w[1]) / 2, y)
+                s = dict(text=w[2] + ' ', size=zr, font='', flags=0, origin=(x0, y + .36 * zr), bbox=(x0, y - .62 * zr, x1, y + .55 * zr), w=w)
+                if len(w) > 4 and int(w[4]) & 2:
+                    subs += [(d, h, m) for d, h, m, _ in hor if d < x1 and h > x0 and .3 * zr < m - y < 1.15 * zr]
+                if grupos[-1]:
+                    u = grupos[-1][-1]['bbox'][2]
+                    if x0 - u > 1.25 * zr or any(u - .2 * zr < m < x0 + .2 * zr and d < y < h for m, d, h in ver):
+                        grupos.append([])
+                grupos[-1].append(s)
+            for g in grupos:
+                ls.append(dict(spans=g, dir=(1.0, 0.0), bbox=(g[0]['bbox'][0], min(s['bbox'][1] for s in g), g[-1]['bbox'][2], max(s['bbox'][3] for s in g)), r=r if len(grupos) == 1 else _pedazo_de(r, [s['w'] for s in g]), de=r))
+        base.append(dict(type=0, bbox=(0, 0, 0, 0), lines=ls))
+
+    def celda(ls):
+        out = []
+        for l in ls:
+            w = [s['w'] for s in l['spans'] if s.get('w')]
+            if not w:
+                continue
+            p = _pedazo_de(l['r'], w)
+            y = l['spans'][0]['origin'][1]
+            if out and abs(out[-1]['_y'] - y) < .4 * z and p['x0'] >= out[-1]['x1'] - 1:
+                u = out[-1]
+                u.update(_pedazo_de(u, u['l'] + w), _y=u['_y'])
+            else:
+                out.append(dict(p, _y=y, b=(0, 0), celda=None))
+        return parrafos([out], None, None, vista)[0] if out else []
+    try:
+        nueva, tabs = _con_tablas(None, base, frozenset(), dict(hor=hor, ver=ver, subs=subs, alto=q['alto'], celda=celda))
+    except Exception:                                            # los cuadros son un agregado
+        if DEPURA is not None:
+            raise
+        return
+    if not tabs:
+        return
+    bs = []
+    for b in nueva:
+        o = []
+        for l in b['lines']:
+            t = ''.join(s['text'] for s in l['spans'])
+            if tablas.CARACTER.fullmatch(t.strip()):
+                x0, y0, x1, y1 = l['bbox']
+                o.append(dict(t=t.strip(), x0=x0, y0=y0, x1=x1, y1=y1, c=z, tam=z, n=False, l=[], b=('tabla', ord(t.strip())), eje=[(x0, (y0 + y1) / 2)], id=None))
+            elif o and l.get('de') is not None and o[-1].get('_de') is l['de']:
+                o[-1] = dict(_pedazo_de(l['de'], o[-1]['l'] + l['r']['l']), _de=l['de'])      # un renglón con blancos que no era de ningún cuadro
+            else:
+                o.append(dict(l['r'], _de=l.get('de')))
+        if o:
+            bs.append(o)
+    for b in bs:
+        for r in b:
+            r.pop('_de', None)
+    q['bs'], q['tab'] = bs, tabs
+
+
+def _pedazo_de(r, ws):
+    """Una parte de un renglón escaneado, con sus palabras."""
+    con = [int(w[4]) for w in ws if len(w) > 4 and cursiva.nuc(w[2])]
+    m = sum(1 for v in con if v & 2)
+    return dict(r, l=ws, t=' '.join(w[2] for w in ws), x0=ws[0][0], x1=ws[-1][1], n=bool(con) and all(v & 4 for v in con), su=0 if not m else 2 if m >= len(con) - (len(con) > 6) else 1)
 
 
 def _poner_tabla(base, n, caja, fuera):
@@ -1440,17 +1625,25 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
         return ws
     try:
         a = lectura(0)
-        if buenas(a) < 12:                                       # ¿estará de costado o al revés?
+        if buenas(a) < max(12, .3 * sum(1 for w in a if len(w[4]) > 2)):      # ¿estará de costado o al revés?
             with CANDADO:
                 letras = tinta(p)[1]
             if letras >= 150:
                 from . import escaneo
                 imagen(200)
-                rot = escaneo.orientacion(cv2.imread(ruta, 0), tmp)
+                h = cv2.imread(ruta, 0)
+                rot = escaneo.orientacion(h, tmp)
+                if not rot and red.hay():                        # un cuadro al revés: la red lo lee para cada lado
+                    h = cv2.resize(h, None, fx=.75, fy=.75, interpolation=cv2.INTER_AREA)
+                    n0 = buenas(red.leer(h.copy(), 150 / 72, [], {}))
+                    for q in (180, 90, 270):
+                        if buenas(red.leer(np.rot90(h, escaneo.CUARTOS[q]).copy(), 150 / 72, [], {})) > max(1.6 * n0, n0 + 10):
+                            rot = q
+                            break
                 if rot:
                     antes, giro = giro, (giro + escaneo.CUARTOS[rot]) % 4
                     b = lectura(0)
-                    if buenas(b) > buenas(a):
+                    if buenas(b) > max(1.3 * buenas(a), buenas(a) + 5):
                         a, vieja = b, []
                     else:
                         giro = antes
@@ -1540,7 +1733,7 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
     bs = consenso.en_bloques(rs)
     orde = False
     nb = [b for g in sentido.ordenar(consenso.tramos(rs)) for b in sentido.en_bloques(g)]
-    if nb and orden_puntos(nb) > orden_puntos(bs) + 4:
+    if nb and (orden_puntos(nb) > orden_puntos(bs) + 4 or sentido.mezcladas(rs)):
         bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
@@ -1907,7 +2100,7 @@ def alinear(ps, bs, ancho):
         sang = next((s for s, n in ss.most_common(1) if n >= 2), 0)
         # el lugar donde empiezan otros renglones es una sangría, no una alineación
         sangria = lambda r: sum(1 for z in todos if abs(z['x0'] - r['x0']) < .2 * al and abs(z['c'] - r['c']) < .1 * r['c'] and bool(z['n']) == bool(r['n']) and not any(z is k for k in rs)) >= 3
-        if re.match(rf'^(?:[{simbolos.VINETA}–—-]\s|\d{{1,3}}[.)]\s|[a-z][.)]\s)', q['t']):
+        if re.match(rf'^(?:[{simbolos.VINETA}–—-]\s|\d{{1,3}}[.)]\s|[a-z][.)]\s)', q['t']) or notas.ABRE.match(q['t']):
             continue
         if sang and len(rs) < 5 and all(abs((r['x0'] + r['x1']) / 2 - (a + sang + d) / 2) < .004 * w for r in rs) and any(r['x0'] - a > 1.3 * sang for r in rs):
             q['al'] = 'c'                                        # al medio, pero de un renglón con sangría: así lo centra el Word
@@ -2108,7 +2301,7 @@ def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
                         (corto or justo and not (lista_bib and ENTRADA.match(act['pri']['t'])) and _termina(a, r, (), largos)) and FIN.search(a['t']) and re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"]', r['t']) and not _no_entraba(a, r, der)) and not (
                         cuerpo and a['x1'] + _primera(r) < der - .34 * ancho and re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"]', r['t']) and not cuelga and not (lista_bib and ENTRADA.match(act['pri']['t']))):
                     pass                                                 # sangría francesa: sigue el mismo ítem
-                elif FIN.search(a['t']) and (corto or sangria or adentro is not None):
+                elif FIN.search(a['t']) and (corto or (sangria or adentro is not None) and not (re.match(r'^[a-záéíóúüñàèâêôûç]', r['t']) and re.search(r'[^.:;?!…][»”")\]]$', a['t']))):
                     nuevo = True
                 elif adentro is not None and a['x0'] > adentro - .5 * alto and re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"—–-]', r['t']) and not re.search(r'[-,]$|(?:^|\s)(?:de|del|la|el|los|las|y|e|o|en|a|por|con|para|and|of|the|in|&)$', a['t']):
                     nuevo = True                                         # otro ítem, aunque el de antes termine sin punto (una dirección web)
@@ -2159,7 +2352,7 @@ def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
                            mar=isinstance(r.get('b'), tuple) and r['b'][1:2] == (red.MARGEN,))
                 out.append(act)
             else:
-                act['t'] = _unir(act['t'], r['t'], cortes)
+                act['t'] = _unir(act['t'], r['t'], cortes, bool(vista))
                 act['c'] += r['c'] * len(r['t'])
                 act['l'] += len(r['t'])
                 act['n'] = act['n'] and r['n']
@@ -2281,7 +2474,16 @@ def _en_linea(antes, b, i, der):
 COMPUESTAS = set()                                               # las palabras con guion que el texto trae enteras, adentro de un renglón
 
 
-def _unir(a, b, cortes):
+def _unir(a, b, cortes, esc=False):
+    """Dos renglones seguidos de un párrafo. «esc»: de un escaneo, donde el guion del corte pudo leerse como raya o quedar afuera de la fotocopia."""
+    if esc:
+        m, n = re.search(rf'([{LET}]{{2,}})([–—]?)$', a), re.match(rf'^([{LET}]+)', b)
+        if m and n and n.group(1)[:1].islower() and m.group(1)[-1:].islower() and palabras().conocida(m.group(1) + n.group(1)) and len(m.group(1) + n.group(1)) >= 5:
+            x, y = m.group(1), n.group(1)
+            P, z = palabras(), lexico().z
+            if not P.conocida(x) or not P.conocida(y) and len(y) > 2 or m.group(2) and z.get((x + y).lower(), 0) >= 3 and (len(x) < 4 or len(y) < 4):
+                cortes[0] += 1
+                return a[:len(a) - len(m.group(2))] + b
     if notas.VOLADA.match(b):                                # la llamada que quedó al principio del renglón de abajo
         return a + b
     if re.search(r'\d[-–]$', a) and re.match(r'\d', b):       # «313-» «319»
@@ -2732,6 +2934,7 @@ def armar(pags, castellano=True):
     cuerpo = c.most_common(1)[0][0] if c else None
     cortes, sal, ant = [0, 0], [], None
     ritmo = _ritmo([b for q in pags if q['k'] == 'd' for b in q['bs']])
+    cuantas = repaso.contar_rayas(pags)
     altos = [(r['h'], len(r['t'])) for q in pags if q['k'] != 'd' for b in q['bs'] for r in b if r.get('h')]
     for q in pags:
         vista = None
@@ -2739,9 +2942,32 @@ def armar(pags, castellano=True):
             v = [(r['h'], len(r['t'])) for b in q['bs'] for r in b if r.get('h')]
             v = v if sum(n for _, n in v) > 600 else altos
             vista = float(np.median(np.repeat([h for h, _ in v], [n for _, n in v])))
+        rotulos = []
+        if q['k'] == 'c' and not q.get('tab'):
+            try:
+                repaso.hoja(q, lexico() if castellano else None, castellano, cuantas)
+            except Exception:                                # el repaso es una ayuda
+                if DEPURA is not None:
+                    raise
+        if q['k'] == 'c' and not q.get('orde') and not q.get('tab'):
+            todos = [r for b in q['bs'] for r in b]
+            if todos and all(r.get('l') for r in todos):
+                nb = [b for g in sentido.ordenar(consenso.tramos(todos)) for b in sentido.en_bloques(g)]
+                if nb and (sentido.mezcladas(todos) or orden_puntos(nb) > orden_puntos(q['bs']) + 4):
+                    q['bs'], q['orde'] = nb, True
+        if q['k'] == 'c' and q.get('rayas') and not q.get('tab'):
+            cuadros_de_escaneo(q, vista)
+        if q['k'] == 'c':
+            try:
+                rotulos = repaso.rotulos(q)
+            except Exception:
+                if DEPURA is not None:
+                    raise
         ps, co = parrafos(q['bs'], cuerpo if q['k'] == 'd' else None, ritmo if q['k'] == 'd' else None, vista)
         if q.get('ancho'):
             alinear(ps, q['bs'], q['ancho'])
+        if rotulos:                                          # los rótulos del margen, al lado de su párrafo
+            repaso.ubicar(ps, [x for g in rotulos for x in parrafos([g], None, None, vista)[0]])
         for x in ps if q.get('tab') else ():
             if tablas.CARACTER.fullmatch(x['t']):
                 x['tabla'] = q['tab'][ord(x['t']) - tablas.CERO]
@@ -2756,6 +2982,9 @@ def armar(pags, castellano=True):
                     continue
                 v = [X.ficha(t, True) if len(t) > 3 else (t, False) for t in x['t'].split(' ')]
                 q['arr'] = q.get('arr', 0) + sum(1 for _, b in v if b)
+                v = [(re.sub(r'^(\W*¿)([Pp])orqué$', r'\1\2or qué', a), b) for a, b in v]      # «¿Porqué se habla…?»
+                if len(v) < 14 and re.fullmatch(r'[O0Q@©€eo][.,]?', v[0][0]) and len(v) > 1 and re.match(r'^(?:19|20)\d\d\b', v[1][0]):
+                    v[0] = ('©', False)                      # «O 2018, Eudeba»
                 x['t'] = DOS_I.sub(_dos_i, ROMANO.sub(_romano, LO.sub(r'\1lo \2', MOTA.sub(r'\1 ', ' '.join(a for a, _ in v)))))
         for x in ps:
             x['t'] = simbolos.con_y(x['t'], q['k'] in 'cso')

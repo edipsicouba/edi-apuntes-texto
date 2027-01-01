@@ -326,6 +326,20 @@ def _volados(M, t, w, x0, s, f, a):
     base, alto = SUBE / (SUBE + BAJA) * ALTO, ALTO / (SUBE + BAJA)
     out = []
     for m in notas.buscar(t, base, alto):
+        if m[7]:                                                 # varios números seguidos, separados por comas también levantadas: «prosodia², ⁸,»
+            sigue, cola, caja = m[7]
+            v = [M.cifras(notas.recorte(t, q, base, alto), 3) for q in [m[:4]] + [q for _, q in sigue]]
+            if all(q[0].isdigit() and q[0][:1] != '0' and q[1] >= .85 and q[2] < .12 for q in v):
+                ant = ''.join(p for p, u, v_, _ in w if u < m[0] - 2 and v_ > m[0] - 1.2 * alto)
+                if re.search(r'[^\W\d_]|[.,;:)\]»”"]$', ant):
+                    ant = re.sub(r'[\d⁰¹²³⁴-⁹*]{1,3}([.,;:)]?)$', r'\1', ant)
+                    e = ALTO / ((SUBE + BAJA) * a)
+                    u, z = x0 + caja[0] / s, x0 + caja[1] / s
+                    y = float(_y(f, (u + z) / 2))
+                    out.append(dict(t=v[0][0] + ''.join(k + q[0] for (k, _), q in zip(sigue, v[1:])) + (',' if cola else ''), seg=min(q[1] for q in v), ant=ant, abre=False,
+                                    signo=False, x0=u, x1=z, y=y, al=a, caja=(u, y + (caja[2] - base) / e, z, y + (caja[3] - base) / e)))
+                    notas.borrar(t, caja)
+            continue
         leido, seg, otro = M.cifras(notas.recorte(t, m, base, alto), 3)
         if not leido and m[1] - m[0] > .35 * alto:               # de a una cifra, si juntas no se entienden
             v = [M.cifras(notas.recorte(t, (u0, u1) + m[2:4], base, alto), 3) for u0, u1 in m[6]]
@@ -337,13 +351,17 @@ def _volados(M, t, w, x0, s, f, a):
                 q = re.match(r'^([\d⁰¹²³⁴-⁹*]{1,3})(?=\W|$)', p) if m[4] else re.search(r'(?:^|[^\W\d]|[^\w\s])([\d⁰¹²³⁴-⁹*]{1,3})[.,;:)]?$', p)
                 if q:
                     junto = unicodedata.normalize('NFKC', q.group(1))
-        ant = ''.join(p for p, u, v, _ in w if u < m[0] - 2 and v > m[0] - 1.2 * alto)
+        ant = [(p, u, v) for p, u, v, _ in w if u < m[0] - 2 and v > m[0] - 1.2 * alto]
+        if ant and not junto and leido.isdigit() and not m[4] and ant[-1][0].isdigit() and ant[-1][2] > m[0] + 2 and leido.startswith(ant[-1][0]) and seg >= .9:
+            junto = leido                                        # «diecinueve años ¹⁵ y»: la red leyó «1», suelto, en ese lugar
+            ant.pop()
+        ant = ''.join(p for p, u, v in ant)
         if not junto and leido.isdigit() and not m[4]:           # «Castel.'», «décadasº», «objetivos1º.»: la red, al pasar por el renglón, tomó el número por otro signo
-            q = re.search(r"""(?<=[^\W\d_]|[.,;:)\]»”"])(\d{0,2})(['’´`"”º°?!])([.,;:)]?)$""", ant)
+            q = re.search(r"""(?<=[^\W\d_]|[.,;:)\]»”"])(\d{0,2})(['’´`"”ºª°?!])([.,;:)]?)$""", ant)
             if q and q.group(1) == leido[:len(q.group(1))] and len(leido) == max(1, len(q.group(1)) + (1 if q.group(1) else 0)):
                 sg, antes = q.group(2), ' '.join(p for p, u, v, _ in w if v < m[0]) + ' ' + ant[:q.start()]
                 h = (m[3] - m[2]) / alto
-                if sg in 'º°':
+                if sg in 'ºª°':
                     bien = seg >= .9 and otro < .1 and not re.search(r'(?<![^\W\d_])[^\W\d_]{1,2}\.?$', ant[:q.start()])
                 elif sg in '?!':
                     bien = seg >= .97 and otro < .1 and {'?': '¿', '!': '¡'}[sg] not in antes
@@ -356,7 +374,10 @@ def _volados(M, t, w, x0, s, f, a):
             ant = re.sub(r'[\d⁰¹²³⁴-⁹*]{1,3}([.,;:)]?)$', r'\1', ant)
         if not m[4] and re.search(r'(?:\d|\b[nN][°ºª]?|\b[nN]r?os?[.°º]?)$', ant):
             continue                                             # «3º», «n°», una potencia
-        if len(junto) > len(leido) and leido in junto or junto and (not leido or seg < .75 and not (junto == '*' and len(leido) == 1)):
+        if not m[4] and notas.bajito(m, base, alto):             # apenas levantado: solo si se lee sin dudas
+            if not (leido.isdigit() and seg >= .97 and otro < .05 and re.search(r'[^\W\d_]{2}[.,;:)\]»”"’]*$|[\])»”"][^\W\d_]{0,2}[.,;:)]?$', ant)):
+                continue
+        elif len(junto) > len(leido) and leido in junto or junto and (not leido or seg < .75 and not (junto == '*' and len(leido) == 1)):
             leido, seg = junto, .7
         elif junto:                                              # la red suele tomar el 4 volado por un asterisco
             seg = max(seg, .6)

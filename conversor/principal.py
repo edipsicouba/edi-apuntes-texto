@@ -330,7 +330,7 @@ def base(limite):
         carga[k] += peso(x)
         if k == PARTE and not x.get('falta'):
             mia.append(x)
-    mia.sort(key=peso)
+    mia.sort(key=peso, reverse=MODO == 'consenso')            # un libro de mil páginas lleva horas y lo lee un solo proceso: si empieza último, los otros tres quedan esperando
     if LIMITE:
         mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
     print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)

@@ -302,8 +302,11 @@ def base(limite):
         c = cats.get(clave) or ['', '', '']
         x = por_id.setdefault(id_, dict(id=id_, titulo=titulo, tipo=tipo, mb=float(mb or 0), nombre=nombre, usos=[]))
         x['usos'].append(dict(clave=clave, seccion=seccion, carrera=c[0], materia=c[1], catedra=c[2]))
-    solo = [i for i in os.environ.get('IDS', '').replace(';', ',').split(',') if i.strip()]
-    lista = [x for x in por_id.values() if not solo or x['id'] in solo]
+    solo, partes = [i for i in os.environ.get('IDS', '').replace(';', ',').split(',') if i.strip()], PARTES
+    if solo and solo[0].startswith('mixtos'):                 # «mixtos/40»: los digitales con alguna hoja escaneada (grupo «m» de la lista), en 40 partes
+        partes = int((solo[0].split('/') + ['40'])[1])
+        solo = ['mixtos']
+    lista = [x for x in por_id.values() if not solo or solo == ['mixtos'] or x['id'] in solo]
     peso = lambda x: x['mb'] + 1.5
     if MODO == 'consenso':                                    # segunda lectura: solo los textos de la lista (páginas a leer e idioma)
         os.environ['LECTURA'] = 'consenso'
@@ -314,7 +317,10 @@ def base(limite):
         hay = {x['id']: x for x in lista}
         # desde el 1/1/2027 los digitales se leen de nuevo todos: el programa ahora mira también negritas, subrayados, ítems, tablas y alineación
         lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=v[0], idioma=v[1], grupo=v[2] if len(v) > 2 else 's', solo_ocr=False)
-                 for i, v in seg.items() if not solo or i in solo]
+                 for i, v in seg.items() if not solo or i in solo or solo == ['mixtos'] and len(v) > 3]
+        if solo == ['mixtos']:
+            for x in lista:
+                x['pags'] = seg[x['id']][3]                   # lo que tardó la primera vez, en hojas
         peso = lambda x: x['pags'] + 1.0                      # el reparto sale solo de la lista: igual en todas las máquinas
     if MODO == 'fichas':                                      # una página de cada texto de la lista, para revisar a ojo
         from . import fichas
@@ -323,11 +329,11 @@ def base(limite):
             lista.append(dict(hay.get(i, dict(id=i, falta=1, mb=1.0)), pag=n, como=como))
         peso = lambda x: 1.0 + min(20, x['mb'] / 10)
     # reparto por peso: a cada máquina le toca más o menos el mismo trabajo
-    carga, mia = [0.0] * PARTES, []
+    carga, mia = [0.0] * partes, []
     # los digitales, que van rápido, en las primeras máquinas: así sus paquetes están primero
-    rapidas = PARTES // 5 if PARTES >= 60 and any(x.get('grupo') == 'd' for x in lista) else 0
+    rapidas = partes // 5 if partes >= 60 and any(x.get('grupo') == 'd' for x in lista) else 0
     for x in sorted(lista, key=lambda x: (-peso(x), x['id'])):
-        cuales = range(PARTES) if not rapidas else range(rapidas) if x.get('grupo') == 'd' else range(rapidas, PARTES)
+        cuales = range(partes) if not rapidas else range(rapidas) if x.get('grupo') == 'd' else range(rapidas, partes)
         k = min(cuales, key=lambda i: (carga[i], i))
         carga[k] += peso(x)
         if k == PARTE and not x.get('falta'):
@@ -335,7 +341,7 @@ def base(limite):
     mia.sort(key=peso, reverse=MODO == 'consenso')            # un libro de mil páginas lleva horas y lo lee un solo proceso: si empieza último, los otros tres quedan esperando
     if LIMITE:
         mia = mia[::max(1, len(mia) // LIMITE)][:LIMITE]
-    print(f'Modo {MODO}. Parte {PARTE + 1} de {PARTES}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
+    print(f'Modo {MODO}. Parte {PARTE + 1} de {partes}: {len(mia)} textos (de {len(lista)} distintos), {TRABAJOS} a la vez', flush=True)
     if MODO == 'fichas':
         return fichas.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)
     base_md.tanda(mia, PARTE, limite, max(TRABAJOS, os.cpu_count() or 1), cf.ProcessPoolExecutor)

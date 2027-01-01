@@ -76,6 +76,7 @@ FECHA5 = re.compile(r'^\W*(?:1[6-9]|20)\d\d\d\W*$')
 GRIEGA = re.compile(r'(?:nom|log|graf|pat|fil|fob|metr|gon|scop|iatr|tom|trof|erg|sof|plej|ples|algi|crac)ías?$')      # «heteronomía»: lleva tilde aunque no esté en el diccionario
 CORREO = re.compile(r'[\w.+-]{2,}@[\w-]{2,}(?:\.[\w-]{2,})+')
 ABRE_ADM, ABRE_PRE = '\ue0a1', '\ue0bf'
+DIRECCION = re.compile(r'(?:https?://|www\.)[\w./%?=&#~+:-]{6,}|[\w-]{3,}\.(?:com|org|gov|gob|edu|net|es|ar|br|mx|cl|co|uk|fr)(?:\.[a-z]{2})?(?:/[\w./%?=&#~+:-]*)?$', re.I)
 ORDINAL = re.compile(r'^[(«“"]*(\d{1,3})\.?[º°ª][.,;:)»”"]*$')
 PARTES = re.compile(rf"^([^\w{L}]*)(.*?)([^\w{L}]*)$", re.S)
 PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
@@ -528,6 +529,7 @@ def _sin_dobles(ws):
 
 TERMINA = re.compile(r'(?:^\(?\w{1,2}|\w{5,})[.!?…]$')         # terminó una oración, o es el número de un ítem
 NUMERO = re.compile(r'^[(<>]?\d{1,4}(?:[.,:]\d+)?(?:[-–/]\d{1,4}(?:[.,:]\d+)?)?[.,;)%*]*$')
+SUELTA = re.compile(NUMERO.pattern + r'|^(?=[IVX]{2})[IVX]{2,5}(?:-[A-Z]{1,2})?[.)]?$')      # o un número romano: «III», «IV-TR»
 
 
 def _solas(lecturas, base):
@@ -536,7 +538,7 @@ def _solas(lecturas, base):
     hay = []
     for k, ws in enumerate(lecturas[1:], 1):
         for w in ws:
-            if not NUMERO.match(w[4]) or w[5] < 70:
+            if not SUELTA.match(w[4]) or w[5] < 70:
                 continue
             cy, al = (w[1] + w[3]) / 2, max(1, w[3] - w[1])
             if any(r['ymin'] - r['al'] < cy < r['ymax'] + r['al'] and _sol(w[0], w[2], r['x0'], r['x1']) > -.6 * r['al'] and
@@ -767,11 +769,15 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
         cf = [c for cs in prob for (t, c, _), k in zip(cs, vieron) if t and firme[k]]      # las lecturas de ayuda, a otro tamaño, suelen venir con confianza cero
         # «xionistas.», el final de «cone-»: un renglón de un solo pedazo, que no está en el diccionario; o lo que dos lecturas vieron igual
-        igual = lambda x: bool(len(nucleo(x[2])) > 2 or NUMERO.match(x[2])) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
+        igual = lambda x: bool(len(nucleo(x[2])) > 2 or SUELTA.match(x[2])) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
         sirve = lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
+        if red is not None and red in vieron and not sirve:       # una dirección de internet, o lo que Tesseract no pudo leer y la red vio con toda seguridad
+            k = vieron.index(red)
+            v = [(nucleo(cs[k][0]), cs[k][0], cs[k][1]) for cs in prob if cs[k][0]]
+            sirve = any(DIRECCION.match(t) and c >= 85 for _, t, c in v) or sum(len(u) for u, _, _ in v) >= 5 and min(c for _, _, c in v) >= 94 and all(re.fullmatch(rf'[{L}]{{2,}}|[A-ZÁÉÍÓÚÑ]', u) for u, _, _ in v)
         if buenas < 2 and (not cf or sum(cf) / len(cf) < 72) and not sirve:
             iguales = lambda x: nucleo(x[2]) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2      # «EN CONTEXTO», «J. Vallejo»
-            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else [x for x in lug if NUMERO.match(x[2]) and iguales(x)]
+            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else [x for x in lug if SUELTA.match(x[2]) and iguales(x)]
             sal, ds = [x[2] for x in lug], 0
         if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
             q = [nucleo(x) for x in sal if len(nucleo(x)) > 1]
@@ -1010,6 +1016,8 @@ class Lexico:
                 return y
         if self.existe(c):
             return c
+        if c.isalpha() and len(x) >= 6 and x[-1] == 'y' and self.z.get(x[:-1], 0) >= 3 and self.es(x[:-1]):      # «descubriry aprender»
+            return c[:-1] + ' ' + c[-1].lower()
         if c[:1].isupper() and c[1:].islower() and len(c) >= 6:
             y = self._apellido(c)
             if y:

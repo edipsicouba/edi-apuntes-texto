@@ -1829,8 +1829,13 @@ def sacar_numeros(pags):
     return out
 
 
+DE_NOTA = re.compile(rf'^\W*(?:\d{{1,3}}[.)\s]|[{notas.CIFRA}])|\b(?:[Ii]b[ií]d|[Ii]dem|(?:ob|op|art|loc)[.,]? ?cit|p[áa]gs?\.|pp?\. ?\d|t\. ?[IVX\d]|vol\. ?[IVX\d]|[Ee]d\.)', re.I)
+
+
 def encabezados(paginas):
-    """Renglones que se repiten arriba o abajo de muchas páginas (título del libro, autor, capítulo)."""
+    """Renglones que se repiten arriba o abajo de muchas páginas (título del libro, autor, capítulo): [(¿arriba?, letras, en un escaneo: altura, tamaño y hojas)]."""
+    if sum(1 for bs, _ in paginas if _region(bs)) > .5 * len(paginas):
+        return _encabezados_de_escaneo(paginas)
     c = collections.Counter()
     for bs, alto in paginas:
         vistos = set()
@@ -1845,35 +1850,134 @@ def encabezados(paginas):
     for bs, alto in paginas:
         borde = {id(r) for r in _bordes(bs, alto, 6)}
         medio.update({_norma(r['t']) for b in bs for r in b if id(r) not in borde})
-    return [k for k, v in c.items() if v >= piso and medio[k[1]] < max(3, .5 * v)]      # [(¿arriba?, letras)]
+    return [(*k, None) for k, v in c.items() if v >= piso and medio[k[1]] < max(3, .5 * v)]
+
+
+def _encabezados_de_escaneo(paginas):
+    """En un escaneo el mismo encabezado puede estar leído con una letra de diferencia («BASAGLIA», «BASACLIA»). Tiene que estar en hojas seguidas, o
+    una sí y una no: «Capítulo 3» y «Referencias bibliográficas» se repiten, pero son títulos."""
+    v = []
+    for i, (bs, alto) in enumerate(paginas):
+        z = _region(bs)
+        for r in _bordes(bs, alto, 6):
+            k, arriba = _norma(r['t']), r['y0'] < .5 * alto
+            if 4 <= len(k) <= 260 and (arriba or not DE_NOTA.search(r['t'])) and not MARCA.match(r['t']):
+                m = re.search(r'^\W*(\d{1,4})\b|\b(\d{1,4})\W*$', r['t'])
+                v.append(((arriba, k), i, r['y0'] / alto, r.get('tam') or r['y1'] - r['y0'], int(m.group(1) or m.group(2)) if m else None))
+    c = collections.Counter({k: len({x[1] for x in v if x[0] == k}) for k in {x[0] for x in v}} if len(v) < 1500 else collections.Counter(x[0] for x in v))
+    grupo = {}
+    firmes = [(q, difflib.SequenceMatcher(None, '', q[1])) for q, n in sorted(c.items(), key=lambda x: (-x[1], x[0]))[:200] if n >= 2 and len(q[1]) >= 7]
+    for (lado, k), n in sorted(c.items(), key=lambda x: (-x[1], x[0])):
+        grupo[lado, k] = (lado, k)
+        if len(k) < 7:
+            continue
+        for q, s in firmes:
+            if q == (lado, k):
+                break
+            if q[0] == lado and abs(len(q[1]) - len(k)) <= 4:
+                s.set_seq1(k)
+                if s.real_quick_ratio() >= .86 and s.quick_ratio() >= .86 and s.ratio() >= .86:
+                    grupo[lado, k] = grupo[q]
+                    break
+    de = collections.defaultdict(list)
+    for k, i, y, z, m in v:
+        de[grupo[k]].append((i, y, z, m))
+    out = []
+    n = sum(1 for bs, _ in paginas if bs)
+    for (lado, k), x in de.items():
+        hs = sorted({i for i, *_ in x})
+        if len(hs) < max(3, .04 * n):
+            continue
+        saltos = sorted(b - a for a, b in zip(hs, hs[1:]))
+        num = [(i, m) for i, _, _, m in x if m is not None]
+        if len(num) > .6 * len(x) and len({m for _, m in num}) > .6 * len(num) and sum(b - a in (j - i, 2 * (j - i)) for (i, a), (j, b) in zip(num, num[1:])) < .4 * (len(num) - 1):
+            continue                                             # «Cuadro 2», «Cuadro 3»: van numerados, y no es el número de página
+        if saltos[int(.4 * len(saltos))] > 4 or len(k) < 7 and len(hs) < .3 * n:      # «fondo», al comienzo de tres hojas, es del texto
+            continue
+        out.append((lado, k, (float(np.median([y for _, y, _, _ in x])), float(np.median([z for _, _, z, _ in x])), set(hs))))
+    for lado in (True, False):                                   # un formulario que se repite («Herramientas / Regla o cinta / métrica») no es un encabezado
+        v = [q for q in out if q[0] == lado]
+        if len(v) > 2:
+            hojas_ = collections.Counter(i for _, _, d in v for i in d[2])
+            varias = {i for i, m in hojas_.items() if m >= 3}
+            if len(varias) >= 3 and len(varias) < .6 * n:
+                out = [q for q in out if q[0] != lado or len(q[2][2] & varias) < .6 * len(q[2][2])]
+    return out
+
+
+def _region(bs):
+    """En un escaneo, de dónde a dónde va lo escrito (la hoja puede tener mucho margen): (arriba, abajo). None: es un digital, o tiene poco."""
+    rs = [r for b in bs for r in b if r.get('l')]
+    if len(rs) < 6:
+        return None
+    return min(r['y0'] for r in rs), max(r['y1'] for r in rs)
 
 
 def _bordes(bs, alto, cuantos=2):
     rs = [r for b in bs for r in b]
-    if len(rs) < 4:
-        return []
+    if len(rs) < 4:                                              # una hoja casi vacía: en un escaneo, lo que está bien en la punta
+        return [r for r in rs if r.get('l') and (r['y1'] < .09 * alto or r['y0'] > .93 * alto)]
     arriba = sorted(rs, key=lambda r: r['y0'])[:cuantos]
     abajo = sorted(rs, key=lambda r: -r['y1'])[:cuantos]
-    return [r for r in arriba if r['y1'] < .16 * alto] + [r for r in abajo if r['y0'] > .86 * alto]
+    a, d = .16 * alto, .86 * alto
+    z = _region(bs)
+    if z:
+        a, d = max(a, z[0] + .1 * (z[1] - z[0])), min(d, z[1] - .1 * (z[1] - z[0]))
+    return [r for r in arriba if r['y1'] < a] + [r for r in abajo if r['y0'] > d]
 
 
-def sacar_bordes(bs, alto, repetidos):
+SELLO = re.compile(r'^\W*\d{1,2}[/.-]\d{1,2}[/.-](?:\d{2}|\d{4})(?:\s+\d{1,2}[:.]\d{2}(?:[:.]\d{2})?)?\W*$')      # «21/03/13 15:21»: la fecha que le pone la cámara o la impresora
+
+
+MARCA = re.compile(r'^\W*(?:Copyrighted\s*mat\w*|Material\s+protegido\b.{0,30}|ebrary|(?:Scanned|Escaneado|Digitalizado)\s+(?:by|with|con|por)\s.{2,40}|(?:Tap)?CamScanner|Hidden page|Página ocultada?)\W*$', re.I)      # lo que le pone el programa del que salió la copia
+
+
+def _solo(r, rs):
+    """¿El número está solo en su altura, y afuera del texto? (En un escaneo, lo que lo distingue de un dato de un cuadro.)"""
+    al = max(3.0, r['y1'] - r['y0'])
+    m = (r['y0'] + r['y1']) / 2
+    otros = [q for q in rs if q is not r and _de_hoja(q['t']) is None]
+    an = max((q['x1'] - q['x0'] for q in otros), default=0)
+    largos = [q for q in otros if q['x1'] - q['x0'] > .6 * an]
+    if len(largos) >= 6 and (r['x0'] > float(np.percentile([q['x1'] for q in largos], 92)) + .5 * al or r['x1'] < float(np.percentile([q['x0'] for q in largos], 8)) - .5 * al):
+        return True                                              # en el margen, a la altura del primer renglón o del último
+    if any(abs((q['y0'] + q['y1']) / 2 - m) < .6 * al and q['x0'] < r['x1'] + 9 * al and q['x1'] > r['x0'] - 9 * al for q in otros):
+        return False
+    col = [q for q in otros if q['x1'] > r['x0'] - 2 * al and q['x0'] < r['x1'] + 2 * al and len(q['t']) > 3]
+    return all(q['y0'] > m for q in col) or all(q['y1'] < m for q in col)
+
+
+def sacar_bordes(bs, alto, repetidos, hoja=0):
     """Saca de la página los encabezados repetidos y el número de página. Devuelve (bloques, número impreso o None)."""
     fuera, numero = set(), None
     for r in _bordes(bs, alto, 6):
         k = _norma(r['t'])
-        if 4 <= len(k) <= 270 and any(k == q or (abs(len(k) - len(q)) <= 6 and
-                                                difflib.SequenceMatcher(None, k, q).ratio() >= .84) for lado, q in repetidos if lado == (r['y0'] < .5 * alto)):
+        def es(d):                                               # el título del capítulo dice lo mismo que el encabezado de sus hojas, pero es más grande, o está más abajo en la primera de ellas
+            if d is None:
+                return True
+            y, z, hs = d
+            if hoja - 1 in hs or hoja - 2 in hs:
+                return True
+            return (r.get('tam') or r['y1'] - r['y0']) <= 1.25 * z and (r['y0'] / alto < y + .035 or any(
+                abs(q['y0'] + q['y1'] - r['y0'] - r['y1']) < 1.4 * (r['y1'] - r['y0']) and _de_hoja(q['t']) is not None for b in bs for q in b))
+        if 4 <= len(k) <= 270 and any((k == q or (abs(len(k) - len(q)) <= 6 and
+                                                 difflib.SequenceMatcher(None, k, q).ratio() >= .84)) and es(d) for lado, q, d in repetidos if lado == (r['y0'] < .5 * alto)):
             fuera.add(id(r))
             m = re.match(r'^\W*(\d{1,4})\s', r['t']) or re.search(r'\s(\d{1,4})\W*$', r['t'])
             if m and numero is None:
                 numero = int(m.group(1))
+    z = _region(bs)
+    todos = [r for b in bs for r in b]
     for quedan in (bs, [[r for r in b if id(r) not in fuera] for b in bs]):      # el número de página, en la punta de la hoja o junto al encabezado
-        for r in _bordes(quedan, alto):
+        v = [r for b in quedan for r in b]
+        punta = {id(r) for r in sorted(v, key=lambda r: r['y0'])[:2] + sorted(v, key=lambda r: -r['y1'])[:2]} if z else ()
+        for r in _bordes(quedan, alto, 4 if z else 2):
             n = _de_hoja(r['t'])
-            if n is not None and id(r) not in fuera:
+            if n is not None and id(r) not in fuera and (not z or (r['y1'] < .16 * alto or r['y0'] > .86 * alto) and id(r) in punta or _solo(r, [q for q in todos if id(q) not in fuera])):
                 fuera.add(id(r))
                 numero = n
+            elif z and (SELLO.match(r['t']) or MARCA.match(r['t'])):
+                fuera.add(id(r))
     if not fuera:
         return bs, None
     out = [[r for r in b if id(r) not in fuera] for b in bs]
@@ -2259,7 +2363,7 @@ def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
                 sum(s > _primera(r) + 1.5 * r['c'] for s, r in zip(d, b[1:])) >= .6 * (len(b) - 1)
         for i, r in enumerate(b):
             aparte = False
-            nuevo = act is None or sueltas or b[i - 1].get('celda') != r.get('celda') or bool(tablas.CARACTER.search(r['t'] + b[i - 1]['t'])) or bool(re.match(rf'^[{simbolos.VINETA}]\s', r['t'])) or bool(formulas.CARACTER.fullmatch(r['t'].rstrip('.,;'))) or bool(i and formulas.CARACTER.fullmatch(b[i - 1]['t'].rstrip('.,;')) and re.match(r'[^a-záéíóúñ]', r['t'])) or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
+            nuevo = act is None or sueltas or r.get('abre') or i and b[i - 1].get('cierra') or b[i - 1].get('celda') != r.get('celda') or bool(tablas.CARACTER.search(r['t'] + b[i - 1]['t'])) or bool(re.match(rf'^[{simbolos.VINETA}]\s', r['t'])) or bool(formulas.CARACTER.fullmatch(r['t'].rstrip('.,;'))) or bool(i and formulas.CARACTER.fullmatch(b[i - 1]['t'].rstrip('.,;')) and re.match(r'[^a-záéíóúñ]', r['t'])) or bool(notas.ABRE.match(r['t']) or notas.ABRE_MIN.match(r['t']) and FIN.search(b[i - 1]['t']))   # cada nota al pie, en su párrafo
             if act is not None and re.search(r'\d[-–]$', b[i - 1]['t']) and re.match(r'^\d{1,4}\W', r['t'] + ' ') and r['y0'] > b[i - 1]['y0']:
                 nuevo = False                                            # un rango de páginas partido: «313-» «319»
             elif act is not None and not nuevo and _sigue_inciso(act['t'], r['t']) and not b[i - 1]['t'].endswith('-'):
@@ -2395,6 +2499,8 @@ def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
                 sigue = True                                     # el bloque empieza adentro: viene del ítem de antes
             if vista and paso and sigue and not guion and q['pri']['y0'] - a['ult']['y0'] > 1.4 * paso and all(any(r is x for x in cima) for r in a['rs']):
                 sigue = None                                     # el encabezado de la hoja no sigue en el texto
+            if q['rs'] and q['rs'][0].get('abre') or a['rs'] and a['rs'][-1].get('cierra'):
+                sigue, guion = None, None                        # en un escaneo: un ítem, o lo que viene después de un renglón de un índice
             if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
                 a['t'] = _unir(a['t'], q['t'], cortes)
                 a['ren'] += q['ren']
@@ -2580,8 +2686,9 @@ def impresos(nums):
         return {}
     c = collections.Counter(n - i for i, n in v)
     d, k = c.most_common(1)[0]
-    if k < 3 or k < .5 * len(v):
-        return {}
+    if k < 3 or k < .5 * len(v):                                 # un escaneo al que le faltan hojas, o con dos páginas del libro en cada una: vale lo que coincide con lo que tiene cerca
+        bien = {i: n for i, n in v if any(j != i and abs(j - i) <= 5 and (m - n == j - i or m - n == 2 * (j - i)) for j, m in v)}
+        return bien if len(bien) >= max(3, .6 * len(v)) else {}
     return {i: i + d for i in range(len(nums)) if i + d > 0}
 
 
@@ -2706,6 +2813,8 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
         vis = clasificar.texto_visible(p) if not nue else 0
         img = clasificar.cobertura_imagen(p)
         k = 's' if (nue or (img > .6 and vis < 200) or vis and clasificar.ocr_a_la_vista(p)) else 'd'
+        if k == 'd' and clasificar.texto_oculto(p) > max(200, 3 * vis):      # la foto de la hoja está en muchos pedacitos, y casi todo el texto es invisible: es el de un OCR viejo
+            k = 's'
         q = dict(k=k, bs=bs, alto=p.rect.height, ancho=p.rect.width, n=len(ws))
         leer = False
         if len(ws) < MINIMO:
@@ -2896,6 +3005,71 @@ def _romano(m):
     return m.group() if m.group(2) == '11' and not re.match(r'(?:[Ss]iglo|[Tt]omo|Juan Pablo|Napoleón)', m.group(1)) else m.group(1) + ' ' + 'I' * len(m.group(2))
 
 
+CORTADA = re.compile(rf'([{LET}]+)-$')
+LO_QUE_SIGUE = re.compile(rf'^(?:[-–—]\s*)?([{LET}]+)([)\]»”"’]*[.,;:]?[)\]»”"’]*[{notas.CIFRA}]{{0,3}}[.,;:]?)(?=\s|$)\s*')
+
+
+def _cosida(u, v, X):
+    """Si el final de «u» y el comienzo de «v» son las dos mitades de una palabra: (la palabra con su signo, dónde empieza en u, dónde termina en v)."""
+    m, n = CORTADA.search(u), LO_QUE_SIGUE.match(v)
+    if not m or not n or not (n.group(1)[:1].islower() or m.group(1).isupper() and n.group(1).isupper() and len(m.group(1)) > 1):
+        return None
+    j = m.group(1) + n.group(1)
+    if not palabras().conocida(j) and not (X and X.existe(j)):
+        y = X.nucleo(j) if X and len(j) >= 7 else j
+        if y == j or ' ' in y or not X.existe(y):                # «orien-» «todas»: orientadas
+            return None
+        j = y
+    return j + n.group(2), m.start(1), n.end()
+
+
+def coser(sal, pags, X):
+    """Une las palabras que quedaron cortadas en un escaneo porque entre las dos mitades había otra cosa: el número de página, una nota, un epígrafe,
+    el cambio de hoja. Devuelve cuántas."""
+    n = 0
+    suelto = lambda q: len(q['t']) < 12 and not re.search(rf'[{LET}]{{3}}', q['t'])
+    def candidatos(ps, pie):                                     # lo que puede seguir: salteando números, encabezados cortos y epígrafes
+        v = [q for q in ps if not q.get('tabla') and not suelto(q) and not q.get('celda')]
+        return [q for q in v if bool(q.get('pie')) == pie][:4]
+    for i, ps in enumerate(sal):
+        if pags[i]['k'] == 'd':
+            continue
+        k = 0
+        while k < len(ps):
+            u = ps[k]
+            if not CORTADA.search(u['t']) or u.get('tabla'):
+                k += 1
+                continue
+            hecho = False
+            for v in candidatos(ps[k + 1:], bool(u.get('pie'))):
+                r = _cosida(u['t'], v['t'], X)
+                if r:
+                    u['t'] = (u['t'][:r[1]] + r[0] + ' ' + v['t'][r[2]:]).strip()
+                    u['it'], u['rs'] = list(u.get('it') or ()) + list(v.get('it') or ()), list(u.get('rs') or ()) + list(v.get('rs') or ())
+                    u['ren'] = (u.get('ren') or 1) + (v.get('ren') or 1)
+                    ps[:] = [q for q in ps if q is not v]
+                    n, hecho = n + 1, True
+                    break
+            if not hecho:
+                k += 1
+        sig = next((j for j in range(i + 1, min(len(sal), i + 3)) if sal[j]), None)
+        if sig is None or pags[sig]['k'] == 'd':
+            continue
+        for pie in (False, True):
+            fin = [q for q in ps if bool(q.get('pie')) == pie and not suelto(q) and not q.get('tabla')][-3:]
+            u = next((q for q in reversed(fin) if CORTADA.search(q['t'])), None)
+            if not u:
+                continue
+            for v in candidatos(sal[sig], pie):
+                r = _cosida(u['t'], v['t'], X)
+                if r:
+                    u['t'], v['t'] = u['t'][:r[1]] + r[0], v['t'][r[2]:]
+                    sal[sig][:] = [q for q in sal[sig] if q['t']]
+                    n += 1
+                    break
+    return n
+
+
 def armar(pags, castellano=True):
     """Texto de cada página, ya limpio, y los datos de cortes y encabezados."""
     rep = encabezados([(q['bs'], q['alto']) for q in pags]) if len(pags) >= 4 else []
@@ -2922,7 +3096,7 @@ def armar(pags, castellano=True):
     for i, q in enumerate(pags):
         if q['k'] == 'd':                                    # los ejes de un gráfico quedan en la ficha, como lo que no pasa al .md
             q['bs'] = [b for b in q['bs'] if not (len(b) == 1 and b[0].get('eje'))]
-        q['bs'], n = sacar_bordes(q['bs'], q['alto'], rep)
+        q['bs'], n = sacar_bordes(q['bs'], q['alto'], rep, i)
         nums.append(sueltos.get(i, n))
     # cuerpo de letra del texto (solo páginas digitales: en un escaneo el tamaño no es confiable)
     c = collections.Counter()
@@ -2986,6 +3160,11 @@ def armar(pags, castellano=True):
                 if len(v) < 14 and re.fullmatch(r'[O0Q@©€eo][.,]?', v[0][0]) and len(v) > 1 and re.match(r'^(?:19|20)\d\d\b', v[1][0]):
                     v[0] = ('©', False)                      # «O 2018, Eudeba»
                 x['t'] = DOS_I.sub(_dos_i, ROMANO.sub(_romano, LO.sub(r'\1lo \2', MOTA.sub(r'\1 ', ' '.join(a for a, _ in v)))))
+                try:
+                    x['t'] = repaso.parrafo(x['t'], X, palabras())
+                except Exception:
+                    if DEPURA is not None:
+                        raise
         for x in ps:
             x['t'] = simbolos.con_y(x['t'], q['k'] in 'cso')
             if castellano:
@@ -3011,6 +3190,16 @@ def armar(pags, castellano=True):
         sal.append(ps)
         if ps:
             ant = ps
+    if any(q['k'] in 'cso' for q in pags):
+        for q, ps in zip(pags, sal):
+            if q['k'] in 'cso':                              # una mota sola no es un párrafo
+                ps[:] = [x for x in ps if x.get('tabla') or re.search(r'\w', x['t']) and not re.fullmatch(r'\W*[a-zà-ÿ]\W*', x['t']) or re.fullmatch(r'\W*(?:\*\s*){3}\W*|…|\.{3}', x['t']) or
+                         any(formulas.CERO <= ord(ch) for ch in x['t'])]
+        try:
+            coser(sal, pags, lexico() if castellano else None)
+        except Exception:
+            if DEPURA is not None:
+                raise
     for abre in (False, True):                               # las llamadas van de a una: se corrige la que rompe la serie
         ls = [(q, m, pq['k'] == 'd') for pq, ps in zip(pags, sal) for q in ps for m in re.finditer(f'[{notas.CIFRA}]{{1,3}}', q['t']) if bool(m.start() == 0 and notas.ABRE.match(q['t'])) == abre]
         ns = [notas.numero(m.group()) for _, m, _ in ls]

@@ -205,7 +205,7 @@ def poner(rs, marcas, altura):
                 t = u.group(1) + u.group(2) + v.group(3)         # lo que sobra es un resto del numerito
             s = re.search(r'[.,;:)\]]$', t) if m['signo'] else None
             r['l'][j] = (x0, x1, t[:s.start()] + c + t[s.start():] if s else t + c, *k)
-            while j + 1 < len(r['l']) and not re.search(r'\w', r['l'][j + 1][2]) and r['l'][j + 1][0] > m['x0'] - .2 * m['al'] and r['l'][j + 1][1] < m['x1'] + .2 * m['al']:
+            while j + 1 < len(r['l']) and (not re.search(r'\w', r['l'][j + 1][2]) or r['l'][j + 1][2].strip('.,;') == m['t']) and r['l'][j + 1][0] > m['x0'] - .2 * m['al'] and r['l'][j + 1][1] < m['x1'] + .2 * m['al']:
                 del r['l'][j + 1]                                # lo que quedó del número tapado: «años¹⁵ - y»
         r['t'] = ' '.join(x[2] for x in r['l'])
         n += 1

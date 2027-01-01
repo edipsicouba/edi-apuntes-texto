@@ -9,7 +9,7 @@ import numpy as np
 import pymupdf
 
 pymupdf.TOOLS.mupdf_display_errors(False)
-CLEAR = re.compile(r'^(?:[A-Z]{6}\+)?Fd\d{3,}')
+CLEAR = re.compile(r'^(?:[A-Z]{6}\+)?(?:Fd\d{3,}|\*.{2,})')      # «Fd170634», «*Courier New-Bold-11021»
 
 
 def _tapa(p):
@@ -38,6 +38,14 @@ def texto_visible(p):
     except Exception:
         n = len(p.get_text().strip())
     return n
+
+
+def texto_oculto(p):
+    """Letras invisibles: la capa que deja un OCR debajo (o encima) de la foto."""
+    try:
+        return sum(len(s.get('chars', ())) for s in p.get_texttrace() if s.get('type') == 3)
+    except Exception:
+        return 0
 
 
 def ocr_a_la_vista(p):

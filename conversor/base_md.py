@@ -2268,6 +2268,8 @@ VINETA = re.compile(rf'^[{simbolos.VINETA}]\s*')
 def _md(q):
     if q.get('tabla'):
         return tablas.escribir(q['tabla'], _md_celda)
+    if RENGLON_VACIO.search(q['t']):
+        q = dict(q, t=_vacios(q['t']), it=[(_vacios(w), c, d) for w, c, d in q.get('it') or ()])
     negras = [int(c) & 4 for w, c, _ in q.get('it') or () if cursiva.nuc(w)]
     t = cursiva.poner(q['t'].replace('*', '\\*').replace('\ue00a', '\\*'), q.get('it') or (), 4 if q.get('tit') and negras and all(negras) else 0, bool(q.get('al')))      # un título en negrita no la lleva palabra por palabra
     if q.get('al') and not re.match(VINETA, t) and re.search(r'\w', t):      # al medio o a la derecha: el Markdown no tiene cómo decirlo, el HTML sí
@@ -2288,8 +2290,18 @@ def _md(q):
     return t
 
 
+RENGLON_VACIO = re.compile(r'_{9,}|[.…]{9,}|-{12,}')             # el lugar para escribir de un formulario: alcanza con que se entienda que está
+
+
+def _vacios(t):
+    t = re.sub(r'_{9,}(?:[ _]*_)?', '________', t)
+    return re.sub(r'(?:…[.…]{2,}|[.…]{8,})', lambda m: '………' if '…' in m.group() else '........', t)
+
+
 def _md_celda(q):
     """Un párrafo adentro de una celda: sin títulos ni alineación; una viñeta queda con su signo."""
+    if RENGLON_VACIO.search(q['t']):
+        q = dict(q, t=_vacios(q['t']), it=[(_vacios(w), c, d) for w, c, d in q.get('it') or ()])
     t = cursiva.poner(q['t'].replace('*', '\\*').replace('\ue00a', '\\*'), q.get('it') or ())
     return re.sub(VINETA, '• ', t) if re.match(VINETA, t) else t
 
@@ -2724,10 +2736,21 @@ def cabecera(item, datos):
 
 
 def _soffice(ruta, a, tmp):
-    subprocess.run(['soffice', '--headless', '--convert-to', a, '--outdir', tmp, ruta], capture_output=True, timeout=300,
-                   env=dict(os.environ, HOME=tmp))
+    """LibreOffice, con varios a la vez en la misma máquina, a veces no llega a arrancar: se prueba de nuevo, con un perfil limpio."""
     f = os.path.join(tmp, os.path.splitext(os.path.basename(ruta))[0] + '.' + a.split(':')[0])
-    return f if os.path.exists(f) else None
+    for k in range(4):
+        casa = tempfile.mkdtemp(dir=tmp)
+        try:
+            r = subprocess.run(['soffice', f'-env:UserInstallation=file://{casa}/perfil', '--headless', '--convert-to', a, '--outdir', tmp, ruta],
+                               capture_output=True, timeout=300, env=dict(os.environ, HOME=casa)).returncode
+        except subprocess.TimeoutExpired:
+            r = 'tarda'
+        shutil.rmtree(casa, ignore_errors=True)
+        if os.path.exists(f):
+            return f
+        print('LibreOffice no arrancó:', r, flush=True)
+        time.sleep(1 + 2 * k)
+    return None
 
 
 def de_word(ruta):
@@ -2819,6 +2842,18 @@ def sin_confirmar(ps, pags, id_):
     b = io.BytesIO()
     Image.fromarray((np.round(a / 85) * 85).astype(np.uint8)).save(b, 'WEBP', lossless=True, quality=80, method=4)
     return b.getvalue(), dict(id=id_, an=an, d=filas)
+
+
+def renglones_de(q):
+    """Los renglones de una página leída: [(x0, y0, x1, y1, texto)]. Los de un cuadro están adentro de sus celdas."""
+    marcar = lambda r: ' '.join('\x01' + x[2] if len(x) > 3 and x[3] else x[2] for x in r['l']) if r.get('l') else r['t']
+    def todos():
+        for r in [r for b in q['bs'] for r in b]:
+            if q.get('tab') and tablas.CARACTER.fullmatch(r['t']):
+                yield from (z for f in q['tab'][ord(r['t']) - tablas.CERO]['filas'] for c in f for x in c for z in x['rs'])
+            else:
+                yield r
+    return [(r['x0'], r['y0'], r['x1'], r['y1'], marcar(r)) for r in todos()]
 
 
 def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
@@ -2932,14 +2967,7 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
     if not pags:
         raise ValueError('sin páginas')
     # los renglones como se leyeron, para la ficha; con una marca, las palabras que los dos programas vieron distinto
-    marcar = lambda r: ' '.join('\x01' + x[2] if len(x) > 3 and x[3] else x[2] for x in r['l']) if r.get('l') else r['t']
-    def renglones(q):                                            # los de un cuadro están adentro de sus celdas
-        for r in [r for b in q['bs'] for r in b]:
-            if q.get('tab') and tablas.CARACTER.fullmatch(r['t']):
-                yield from (z for f in q['tab'][ord(r['t']) - tablas.CERO]['filas'] for c in f for x in c for z in x['rs'])
-            else:
-                yield r
-    crudas = [[(r['x0'], r['y0'], r['x1'], r['y1'], marcar(r)) for r in renglones(q)] for q in pags] if cons else None
+    crudas = [renglones_de(q) for q in pags] if cons else None
     ps, imp, cortes, rep = armar(pags, idioma == 'spa')
     volados = sum(len(re.findall(f'[{notas.CIFRA}]+', q['t'])) for x in ps for q in x)
     textos = [notas.visible('\n\n'.join(formulas.escribir(_md(q), pags[i].get('form') or []) for q in x)) for i, x in enumerate(ps)]

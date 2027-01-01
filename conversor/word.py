@@ -97,6 +97,14 @@ def _forma(e):
     return d
 
 
+SUBE = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
+VOLADAS = str.maketrans('ivxlcdm-', 'ⁱᵛˣˡᶜᵈᵐ⁻')
+
+
+def _volado(t):
+    return ''.join(chr(notas.CERO + int(c)) if c.isdigit() and c.isascii() else c for c in t.translate(VOLADAS))
+
+
 ROM = [(1000, 'm'), (900, 'cm'), (500, 'd'), (400, 'cd'), (100, 'c'), (90, 'xc'), (50, 'l'), (40, 'xl'), (10, 'x'), (9, 'ix'), (5, 'v'), (4, 'iv'), (1, 'i')]
 
 
@@ -137,7 +145,15 @@ class Word:
         self.pies = {k: {x.get(W + 'id'): x for x in r if x.get(W + 'type') in (None, 'normal')} if r is not None else {}
                      for k, r in (('footnote', self._xml('word/footnotes.xml')), ('endnote', self._xml('word/endnotes.xml')))}
         self.cuenta = collections.Counter()
-        self.pend = []                                       # notas llamadas en el párrafo, que van abajo de él
+        self.como, self.alfinal = {'footnote': 'decimal', 'endnote': 'lowerRoman'}, {'footnote': False, 'endnote': True}
+        aj = self._xml('word/settings.xml')
+        for k in self.como:
+            for e in ([aj] if aj is not None else []) + [x for x in self.doc.iter(W + 'sectPr')]:
+                p = _hijo(e, k + 'Pr')
+                self.como[k] = _val(p, 'numFmt') or self.como[k]
+                if _val(p, 'pos'):
+                    self.alfinal[k] = _val(p, 'pos') in ('docEnd', 'sectEnd')
+        self.pend, self.ultimas = [], []                     # notas llamadas en el párrafo, que van abajo de él; y las que van al final del texto
         self.formulas = self._formulas(ruta) if self.doc.find(f'.//{M}oMath') is not None else []
         self.nf = 0
         self.fotos = 0
@@ -310,8 +326,11 @@ class Word:
         def pone(t):
             if d.get('caps'):
                 t = t.upper()
-            if vol:
+            if vol and re.fullmatch(r'\s*(?:[-−–]?\d{1,3}|\*{1,3}|\(\d{1,3}\))(?:\s?[,;–-]\s?\d{1,3})*[.,]?\s*', t):
+                t = re.sub(r'^(\s*)[-−–](?=\d)', r'\1⁻', t)
                 t = re.sub(r'[\d*]', lambda m: chr(notas.CERO + (10 if m.group() == '*' else int(m.group()))), t)
+            elif d.get('alto') == 'subscript' and re.fullmatch(r'\s*\d{1,2}\s*', t):
+                t = t.translate(SUBE)
             out.append((t, bits, d.get('z', 10)))
         for x in r:
             if x.tag == W + 't':
@@ -339,12 +358,12 @@ class Word:
                 if i not in self.pies[k]:
                     continue
                 if _si(x, 'x') is None and x.get(W + 'customMarkFollows') in ('1', 'true'):
-                    self.pend.append((None, self.pies[k][i]))
+                    (self.ultimas if self.alfinal[k] else self.pend).append((None, self.pies[k][i]))
                     continue
                 self.cuenta[k] += 1
-                n = str(self.cuenta[k])
-                out.append((''.join(chr(notas.CERO + int(c)) for c in n), bits & 1, None))
-                self.pend.append((n, self.pies[k][i]))
+                n = _volado(_numero(self.cuenta[k], self.como[k]) or str(self.cuenta[k]))
+                out.append((n, bits & 1, None))
+                (self.ultimas if self.alfinal[k] else self.pend).append((n, self.pies[k][i]))
             elif x.tag == MC + 'AlternateContent':
                 self._alternativa(x, self._dibujo)
             elif x.tag in (W + 'drawing', W + 'pict', W + 'object'):
@@ -465,14 +484,15 @@ class Word:
                 self._alternativa(x, lambda y: out.extend(self.bloques(y, cuadro, hondo)))
         return out
 
-    def notas(self):
+    def notas(self, todas=False):
         out, v, self.pend = [], self.pend, []
+        if todas:
+            v, self.ultimas = v + self.ultimas, []
         for n, e in v:
             ps = self.bloques(e, (), 1)
             if ps and n:
-                vol = ''.join(chr(notas.CERO + int(c)) for c in n)
-                ps[0]['t'] = vol + ' ' + re.sub(rf'^[{notas.CIFRA}\d]{{1,3}}\s*(?=\D)', '', ps[0]['t'])
-                ps[0]['it'] = [(vol, 0, ())] + list(ps[0]['it'])
+                ps[0]['t'] = n + ' ' + re.sub(rf'^[{notas.CIFRA}\d]{{1,3}}\s*(?=\D)', '', ps[0]['t'])
+                ps[0]['it'] = [(n, 0, ())] + list(ps[0]['it'])
             for q in ps:
                 q['nota'] = True
             out += ps
@@ -497,6 +517,7 @@ class Word:
                 elif x.tag in PASA:
                     yield from cs(x)
         todas = [r for r in rs(t) if _hijo(_hijo(r, 'trPr'), 'del') is None]
+        propias = len(list(cs(todas[0]))) if todas else 0        # cuántas celdas tiene de verdad la primera fila: una combinada es una sola
         for nr, r in enumerate(todas):
             tr, f = _hijo(r, 'trPr'), []
             if not nr and _si(tr, 'tblHeader'):
@@ -530,7 +551,7 @@ class Word:
             return suelto                                        # un recuadro, o una página armada en columnas
         filas = [[[y for q in c for y in (self._sin_cuadro(q))] for c in f] for f in filas]
         negra = lambda q: bool(q['it']) and all(c & 4 for w, c, _ in q['it'] if cursiva.nuc(w))
-        cab = cab or len(filas) > 1 and all(c for c in filas[0]) and all(negra(q) for c in filas[0] for q in c) and not all(negra(q) for f in filas[1:] for c in f for q in c)
+        cab = cab or len(filas) > 1 and sum(map(bool, filas[0])) >= max(2, propias) and all(negra(q) for c in filas[0] for q in c) and not all(negra(q) for f in filas[1:] for c in f for q in c)
         q = dict(t=' ¶ '.join(q['t'] for f in filas for c in f for q in c), it=(), tit=0, al=None, z=suelto[0]['z'], tabla=dict(tipo='lineas', filas=filas, titulo=cab))
         return [q]
 
@@ -540,14 +561,39 @@ class Word:
             return [q]
         return [y for f in q['tabla']['filas'] for c in f for y in c]
 
+    def encabezado(self, ps):
+        """Lo que dice el encabezado de la primera hoja, si no lo repite el texto: a veces el título está ahí."""
+        s, rel = next(self.doc.iter(W + 'sectPr'), None), self._xml('word/_rels/document.xml.rels')
+        if s is None or rel is None:
+            return []
+        R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
+        h = {x.get(W + 'type'): x.get(R) or next((v for k, v in x.attrib.items() if k.endswith('}id')), None) for x in s.findall(W + 'headerReference')}
+        i = h.get('first') if _si(s, 'titlePg') and 'first' in h else h.get('default')
+        e = self._xml(next(('word/' + x.get('Target', '').lstrip('/').removeprefix('word/') for x in rel if x.get('Id') == i), '')) if i else None
+        if e is None:
+            return []
+        fo = self.fotos
+        v = self.bloques(e, (), 1)
+        self.fotos = fo
+        nuc = lambda t: re.sub(r'[\W\d_]', '', t.lower())
+        arriba = nuc(' '.join(q['t'] for q in ps[:12]))
+        out = []
+        for q in v:
+            k = nuc(q['t'])
+            if len(k) < 4 or k in arriba or re.fullmatch(r'\W*(?:p[áa]g(?:ina|\.)?)?\W*\d*(?:\W*(?:de|/)\W*\d+)?\W*', q['t'], re.I):
+                continue
+            out.append(dict(q, enc=True))
+        return out
+
     # ------------------------------------------------------------ todo
     def leer(self):
         self.leidas = []
         cuerpo = _hijo(self.doc, 'body')
-        ps = self.bloques(cuerpo if cuerpo is not None else self.doc) + self.notas()
+        ps = self.bloques(cuerpo if cuerpo is not None else self.doc) + self.notas(True)
+        ps = self.encabezado(ps) + ps
         z = collections.Counter()
         for q in ps:
-            z[q['z']] += len(q['t'])
+            z[q['z']] += 0 if q.get('nota') else len(q['t'])
         comun = z.most_common(1)[0][0] if z else 0
         ps = _seguidos(ps)
         for q in ps:
@@ -555,7 +601,10 @@ class Word:
                 continue
             k = q['z'] / comun if comun else 1
             negra = bool(q['it']) and all(c & 4 for w, c, _ in q['it'] if cursiva.nuc(w))
-            q['tit'] = 2 if k >= 1.45 else 3 if k >= 1.17 or 0 < q.get('esq', 0) <= 3 and not q.get('item') else 4 if negra and not q['t'].endswith((',', ';')) else 0
+            estilo = 0 < q.get('esq', 0) <= 3 and not q.get('item') and len(q['t']) <= 140 and not re.search(r'[.,;]$', q['t'])      # un título de estilo, aunque no se vea distinto
+            q['tit'] = 2 if k >= 1.45 else 3 if k >= 1.17 or estilo and not negra else 4 if negra and not q['t'].endswith((',', ';')) else 0
+            if estilo and negra and q['tit'] == 4:
+                q['tit'] = 3
         return ps, self.leidas
 
 
@@ -565,6 +614,9 @@ def _unir(a, b):
     a['ren'] = len(b['t'])
     a['t'] = base_md._unir(a['t'], b['t'], [0, 0]) if re.search(r'[^\W\d_]-$', a['t']) else a['t'] + ' ' + b['t']
     a['it'] = list(a['it']) + list(b['it'])
+
+
+RELLENO = re.compile(r'_{7,}(?:\s*_{3,})*')
 
 
 def _seguidos(ps):

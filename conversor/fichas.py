@@ -164,6 +164,16 @@ def de_word(pdf, id_):
         return None
     n = -max(v)[1]
     g, rs = pagina(d[n], 'd')
+    try:                                                         # los renglones, con los cuadros separados por celda
+        una, sola = pymupdf.open(), pdf + '.una.pdf'
+        una.insert_pdf(d, from_page=n, to_page=n)
+        una.save(sola)
+        pags, _ = base_md.leer_pdf(sola, os.path.dirname(pdf), con_ocr=False)
+        W, H, r2 = d[n].rect.width, d[n].rect.height, base_md.renglones_de(pags[0])
+        if sum(len(r[4]) for r in r2) > .8 * sum(len(r[4]) for r in rs):
+            rs = [[a / W, b / H, c / W, e / H, t] for a, b, c, e, t in r2]
+    except Exception as e:
+        print('ficha de Word:', type(e).__name__, flush=True)
     tot = len(d)
     d.close()
     b, an, al = _webp(g)

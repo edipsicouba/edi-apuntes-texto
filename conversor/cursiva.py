@@ -212,6 +212,49 @@ def de_renglon(r):
 BORDE = re.compile(r'^([^\w]*)(.*?)([^\w]*)$', re.S)
 
 
+FUNCION = set('de del la el los las lo un una unos unas en al con por para sin sobre entre the of and in to an for on with from le les des du et der die das und von'.split())
+
+
+def completar(it, ficha=False):
+    """La cursiva de un título que se corta en una palabra que no termina nada («*formación del* especialista.») sigue hasta el signo que viene.
+    ficha: es una entrada de bibliografía; en el texto de corrido, sigue una palabra nada más."""
+    v = list(it)
+    si = [bool(int(x[1]) & 1) for x in v]
+    fin = re.compile(r'[.,;:)\]»”"?!]$')
+    k = 0
+    while k < len(v):
+        if not si[k]:
+            k += 1
+            continue
+        e = k
+        while e + 1 < len(v) and si[e + 1]:
+            e += 1
+        sig = e + 1
+        if e - k >= 2:
+            if nuc(v[e][0]).lower() in FUNCION and re.search(r'[.,;:)»”?!]$', v[e - 1][0]):      # «…*pertinentes. Los* terapeutas»: ya es otra cosa
+                v[e] = (v[e][0], int(v[e][1]) & ~1) + tuple(v[e][2:])
+            elif nuc(v[e][0]).lower() in FUNCION and not fin.search(v[e][0]) and (ficha or e - k >= 4 or any(si[e + 2:e + 3])):
+                j = e + 1
+                while j < len(v) and j - e <= (5 if ficha else 1) and re.match(r'^[^\W\d_]', v[j][0]):
+                    j += 1
+                    if fin.search(v[j - 1][0]):
+                        break
+                if j > e + 1 and (not ficha or fin.search(v[j - 1][0])):
+                    for a in range(e + 1, j):
+                        v[a] = (v[a][0], int(v[a][1]) | 1) + tuple(v[a][2:])
+                    sig = j
+            if ficha and k and not fin.search(v[k - 1][0]) and v[k][0][:1].isalpha():      # «(2011) Sistema *Interactivo Multimedia*»
+                j = k - 1
+                while j > 0 and k - j < 2 and not fin.search(v[j - 1][0]):
+                    j -= 1
+                if j > 0 and re.search(r'(?:\)|\d)[.:,]?$|[.:”]$', v[j - 1][0]) and re.match(r'^[A-ZÁÉÍÓÚÑ][a-záéíóúñü]{2,}', v[j][0]) and not re.match(r'^[A-Z]\.$', v[j - 1][0]) and not any(
+                        nuc(v[a][0]).lower() in ('en', 'in', 'rev', 'ver', 'trad', 'véase', 'véanse', 'cf', 'cfr', 'seminario', 'revista', 'diario', 'tesis', 'libro', 'clase', 'traducción', 'diccionario', 'the', 'journal', 'editorial', 'ed') for a in range(j, k)):
+                    for a in range(j, k):
+                        v[a] = (v[a][0], int(v[a][1]) | 1) + tuple(v[a][2:])
+        k = sig
+    return v
+
+
 def _enteras(it):
     """Las palabras de los renglones, con las cortadas por el guion ya unidas: [(letras, ¿cursiva?, dudas)]."""
     src = []

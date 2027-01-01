@@ -273,10 +273,23 @@ def de_reglas(hor, usadas, bs, cajas=()):
             for n, b in enumerate(bandas):
                 if not col[n] and b['f'] and len(b['f']) <= 14 and sorted(len(o['t']) for o in b['v'])[len(b['v']) // 2] < 70:
                     col[n] = not any(o['x0'] < x - 1 and o['x1'] > x + 1 for o in b['v'] for x in calles)
+                    if not col[n]:                               # pasa apenas del medio del blanco: ¿queda la misma cantidad de blancos con ella?
+                        ya = [f for q, c in zip(bandas, col) if c for f in q['f']]
+                        col[n] = len(_blancos(ya + b['f'], z)) >= len(calles) and len({sum(x < (o['x0'] + o['x1']) / 2 for x in calles) for o in b['v']}) > 1
+        def otro(n):                                             # el encabezado de otro cuadro: va marcado como el primero y sus columnas son otras
+            if not (1 <= len(bandas[n]['f']) <= 4 and len(bandas[n]['v']) > 1 and _marcado(bandas[n]['v']) > .8 and len(bandas[n - 1]['f']) > 2 and _marcado(bandas[n - 1]['v']) < .4 and _marcado(bandas[0]['v']) > .8):
+                return False
+            b = [f for q in bandas[1:n] for f in q['f']]
+            return any(o['x0'] < (x + y) / 2 - 2 and o['x1'] > (x + y) / 2 + 2 for o in bandas[n]['v'] for x, y in _bordes(b, [], _blancos(b, z), z))
+        if bandas and bandas[-1]['f'] and len(bandas[-1]['f']) <= 4 and len(bandas[-1]['v']) > 1 and _marcado(bandas[-1]['v']) > .8 and (len(bandas) == 1 or otro(len(bandas) - 1)):
+            b = _abierta(ls, ys[-1], x0, x1, z, [x for x in h if x[2] > ys[-1] + 3 and min(x[1], x1) - max(x[0], x0) > 30])
+            if b and libre(b['y0'], b['y1'], x0, x1):            # un encabezado entre dos rayas y las filas abajo, sin raya que cierre: sigue en la otra hoja
+                bandas.append(b)
+                col.append(True)
         i = 0
         while i < len(bandas):
             j = i
-            while j < len(bandas) and col[j]:
+            while j < len(bandas) and col[j] and not (j > i and otro(j)):
                 j += 1
             if j > i:
                 t = _tres_rayas(bandas[i:j], x0, x1, [x for x in h if x[0] > x0 - 3 and x[1] < x1 + 3 and x[1] - x[0] < .92 * (x1 - x0)])
@@ -284,6 +297,19 @@ def de_reglas(hor, usadas, bs, cajas=()):
                     out.append(t)
             i = max(j, i + 1)
     return out
+
+
+def _abierta(ls, y0, x0, x1, z, rayas):
+    """Los renglones que siguen abajo de la última raya y respetan sus mismas columnas."""
+    tope = min((r[2] for r in rayas), default=1e9)
+    v, y = [], y0
+    for o in sorted((o for o in ls if o['y'] > y0 + .5 * z and o['y'] < tope and x0 - 4 < (o['x0'] + o['x1']) / 2 < x1 + 4), key=lambda o: o['y']):
+        if o['y'] - y > 3.4 * z or o['x1'] - o['x0'] > .7 * (x1 - x0):
+            break
+        v.append(o)
+        y = max(y, o['y'])
+    f = renglones_de(v)
+    return dict(y0=y0, y1=y + .3 * z, v=v, f=f, abierta=True) if len(f) > 2 else None
 
 
 def renglones_de(v):
@@ -327,6 +353,296 @@ def _calles(filas, x0, x1, z):
     return sal
 
 
+def _sigue(a, b):
+    """¿El renglón «b» de una columna sigue la oración de «a»?"""
+    return bool(re.search(r'[A-Za-záéíóúüñ]-$', a) or CUELGA.search(a) or re.match(r'^[a-záéíóúüñ(,;)]', b) and not re.search(r'[.:;!?]$', a))
+
+
+def _blancos(filas, z):
+    """Los blancos que bajan de punta a punta por todos los renglones: [(desde, hasta)]. En un escaneo se miran las palabras, no los pedazos."""
+    ev = []
+    for f in filas:
+        r = _corridas(f, z)
+        ev += [(a, 1) for a, _ in r] + [(b, -1) for _, b in r]
+    tol, out, n, ini = 0 if len(filas) < 14 else int(.03 * len(filas)), [], 0, None
+    for x, d in sorted(ev):
+        antes, n = n, n + d
+        if antes > tol >= n:
+            ini = x
+        elif antes <= tol < n:
+            if ini is not None and x - ini > .55 * z:
+                out.append((ini, x))
+            ini = None
+    return out
+
+
+def _corridas(f, z):
+    """Lo escrito en un renglón, junto lo que no deja un blanco más ancho que un espacio: [[desde, hasta]]."""
+    r = []
+    for a, b in sorted((s['bbox'][0], s['bbox'][2]) for o in f for s in o['l']['spans'] if s['text'].strip()):
+        if r and a - r[-1][1] < .62 * z:
+            r[-1][1] = max(r[-1][1], b)
+        else:
+            r.append([a, b])
+    return r
+
+
+def _bordes(fs, ca, hs, z):
+    """Las columnas que empiezan parejas aunque el blanco que las separa sea angosto: los blancos de «hs» y los que faltaban."""
+    cor = [_corridas(f, z) for f in fs]
+    ini = sorted([(a, 1) for r in cor for a, _ in r] + [(o['x0'], 1) for o in ca])
+    grupos = []
+    for a, _ in ini:
+        if grupos and a - grupos[-1][0] < .5 * z:
+            grupos[-1].append(a)
+        else:
+            grupos.append([a])
+    out = list(hs)
+    for g in sorted(grupos, key=len, reverse=True):
+        x = g[0]
+        if len(g) < max(3, .12 * len(fs)) or any(a - 1.2 * z < x < b + 1.2 * z for a, b in out):
+            continue
+        cruzan = sum(any(a < x - .5 * z and b > x + .35 * z for a, b in r) for r in cor)
+        izq = [b for r in cor for a, b in r if b < x + .35 * z and a < x - 2 * z]
+        antes = sum(any(a < x - .5 * z and b > x - 9 * z for a, b in r) for r in cor)
+        if cruzan > .06 * len(fs) or len(izq) < 3 or antes < 3:
+            continue
+        izq = [b for b in izq if b < x]
+        out.append((max(izq, default=x - .3 * z), x))
+    return sorted(out)
+
+
+def _cortar(o, cortes, z, hueco=.3):
+    """Un pedazo que pasa por encima de un blanco, partido ahí: [(columna, pedazo)]; si va de corrido, queda entero en la primera."""
+    g = collections.OrderedDict()
+    for s in o['l']['spans']:
+        if s['text'].strip():
+            g.setdefault(sum(c < (s['bbox'][0] + s['bbox'][2]) / 2 for c in cortes), []).append(s)
+    ks = sorted(g)
+    if len(ks) < 2 or any(min(s['bbox'][0] for s in g[b]) - max(s['bbox'][2] for s in g[a]) < hueco * z for a, b in zip(ks, ks[1:])):
+        return [(sum(c < (o['x0'] + o['x1']) / 2 for c in cortes) if len(ks) < 2 else ks[0], o)]
+    out = []
+    for k in ks:
+        v = [s['bbox'] for s in g[k]]
+        out.append((k, pedazo(dict(o['l'], spans=g[k], bbox=(min(b[0] for b in v), min(b[1] for b in v), max(b[2] for b in v), max(b[3] for b in v))))))
+    return out
+
+
+def _por_primera(cols, z):
+    """Las filas que marca la primera columna: cada rótulo («L.1.», una fecha, un nombre) abre una, si a su altura las otras columnas también
+    empiezan algo. cols: [[pedazo, …] de arriba abajo, por columna] → [[[pedazo, …] por columna], …] o None."""
+    if len(cols) < 2 or len(cols[0]) < 2:
+        return None
+    dys = sorted(b['y'] - a['y'] for x in cols for a, b in zip(x, x[1:]) if b['y'] - a['y'] > .5 * z)
+    if len(dys) < 4:
+        return None
+    paso = dys[int(.3 * len(dys))]
+    ent = [cols[0][0]]
+    for a, b in zip(cols[0], cols[0][1:]):
+        if b['y'] - a['y'] > 1.4 * paso or b['y'] - a['y'] > .5 * z and not _sigue(a['t'], b['t']) and len(a['t']) < 14:
+            ent.append(b)
+    if len(ent) < 2 or sum(len(x) for x in cols[1:]) < 1.5 * len(ent) * (len(cols) - 1) * .7:
+        return None
+    ys, bien = [], 0
+    for e in ent[1:]:
+        hay = nuevos = 0
+        for x in cols[1:]:
+            k = next((n for n, o in enumerate(x) if abs(o['y'] - e['y']) < .5 * z), None)
+            if k is None:
+                continue
+            hay += 1
+            nuevos += k == 0 or bool(FIN.search(x[k - 1]['t'])) or x[k]['y'] - x[k - 1]['y'] > 1.25 * paso and not _sigue(x[k - 1]['t'], x[k]['t'])
+        if hay and nuevos >= max(1, .5 * hay):
+            ys.append(e['y'] - .5 * z)
+    if len(ys) < max(1, .8 * (len(ent) - 1)):
+        return None
+    return [[[o for o in x if sum(y < o['y'] for y in ys) == n] for x in cols] for n in range(len(ys) + 1)]
+
+
+def _envuelto(cabeza, cuerpo, z):
+    """Los cuadros con celdas de varios renglones: las columnas son los blancos que bajan por todo el cuadro, y cada tramo entre rayas (o entre
+    dos blancos parejos) es una fila. Devuelve (cortes, [[[pedazo, …] por columna] por fila]) o None si es un cuadro de un renglón por fila."""
+    fs = [f for b in cuerpo for f in b['f']]
+    if len(fs) < 3:
+        return None
+    ca = [o for f in cabeza['f'] for o in f] if cabeza else []
+    hs = _bordes(fs, ca, _blancos(fs, z), z)
+    if not hs:
+        return None
+    while True:                                                  # un corte vale si la columna de la derecha empieza pareja y las dos tienen texto
+        cortes = [(a + b) / 2 for a, b in hs]
+        lim = [-1e9] + cortes + [1e9]
+        mal = None
+        for n, (a, b) in enumerate(hs):
+            izq = [f for f in fs if any(lim[n] < o['x0'] + 1 and o['x0'] < a for o in f)]
+            der = [min(x for x in xs) for f in fs for xs in [[s['bbox'][0] for o in f for s in o['l']['spans'] if s['text'].strip() and cortes[n] < s['bbox'][0] < lim[n + 2]]] if xs]
+            arriba = lambda u, v: any(u < (o['x0'] + o['x1']) / 2 < v for o in ca)
+            parejos = max(sum(x - b < .7 * z for x in der), sum(abs(x - sorted(der)[len(der) // 2]) < .7 * z for x in der)) if der else 0      # la hoja puede estar torcida
+            if not der or not izq or len(izq) < 2 and not arriba(lim[n], cortes[n]) or len(der) < 2 and not arriba(cortes[n], lim[n + 2]) or parejos < .45 * len(der) and b - a < 1.5 * z or b - a < .85 * z and len(der) + sum(abs(o['x0'] - b) < .6 * z for o in ca) < 3:
+                mal = n
+                break
+        if mal is None:
+            break
+        del hs[mal]
+        if not hs:
+            return None
+    k = len(cortes) + 1
+    porcol = [[collections.defaultdict(list) for _ in range(k)] for _ in cuerpo]
+    col = []
+    for b in cuerpo:
+        v = [[] for _ in range(k)]
+        for f in b['f']:
+            for o in f:
+                for j, q in _cortar(o, cortes, z):
+                    v[j].append(q)
+        col.append([sorted(x, key=lambda o: (o['y'], o['x0'])) for x in v])
+    pares, sig, dys = 0, 0, []
+    letras = lambda t: len(re.findall(r'[A-Za-zÁÉÍÓÚÜÑáéíóúüñ]', t)) > 2
+    todos = [o for v in col for x in v for o in x]
+    if sum(not letras(o['t']) for o in todos) > .4 * len(todos):
+        return None                                              # un cuadro de números: cada renglón es una fila
+    for v in col:
+        for x in v:
+            for a, b in zip(x, x[1:]):
+                if b['y'] - a['y'] > .5 * z:
+                    dys.append(b['y'] - a['y'])
+    if len(dys) < 3:
+        return None
+    paso = sorted(dys)[int(.3 * len(dys))]
+    for v in col:
+        for x in v:
+            for a, b in zip(x, x[1:]):
+                if .5 * z < b['y'] - a['y'] < 1.4 * paso and letras(a['t']) and letras(b['t']):
+                    pares += 1
+                    sig += a['t'] != b['t'] and _sigue(a['t'], b['t'])      # «Haga un círculo en», en todos los renglones: cada uno es una fila
+    llenas = sum(len({j for o in f for j, _ in _cortar(o, cortes, z)}) for f in fs) / (len(fs) * k)
+    w = sig / max(1, pares)
+    if pares < 4 or not (w >= .25 and llenas < .8 or w >= .55):
+        return None
+    filas = []
+    for v in col:
+        todo = sorted((o for x in v for o in x), key=lambda o: o['y'] - .72 * o['z'])
+        if not todo:
+            continue
+        tope, cortesy = todo[0]['y'] + .22 * todo[0]['z'], []
+        for o in todo[1:]:
+            arr = o['y'] - .72 * o['z']
+            if arr - tope > max(.18 * z, paso - .94 * z) + .28 * z:
+                cortesy.append((tope + arr) / 2)
+            tope = max(tope, o['y'] + .22 * o['z'])
+        pri = _por_primera(v, z)
+        if pri and len(pri) > len(cortesy) + 1:
+            filas += pri
+            continue
+        bloques = [[[o for o in x if sum(y < o['y'] - .25 * o['z'] for y in cortesy) == n] for x in v] for n in range(len(cortesy) + 1)]
+        ult = None
+        for b in bloques:
+            y = min(o['y'] for x in b for o in x)
+            arriba = [j for j, x in enumerate(b) if x and x[0]['y'] - y < .45 * z]
+            sigue = ult is not None and any(b[j] and ult[j] and _sigue(ult[j][-1]['t'], b[j][0]['t']) and not re.match(r'^[a-záéíóúüñ]', ult[j][0]['t']) for j in range(k))
+            if ult is None or not sigue and (0 in arriba or len(arriba) >= max(2, .6 * k)):
+                filas.append([list(x) for x in b])
+                ult = filas[-1]
+            else:
+                for j, x in enumerate(b):
+                    ult[j] += x
+    if max(sum(len(o['t']) for o in x) for f in filas for x in f) > 900:
+        return None
+    if k == 2 and (len(filas) < 2 or not cabeza and len(cuerpo) < 3 and max(len(x) for f in filas for x in f) > 7):
+        return None                                              # texto a dos columnas entre dos rayas
+    return cortes, filas
+
+
+def con_calle(ls):
+    """En una hoja escaneada sin rayas: los renglones seguidos que dejan un mismo blanco en el medio y forman filas de celdas con varios renglones
+    («L.1. | El tema principal … | Ídem en un 80 % …»). ls: pedazos → [dict(tipo, caja, filas, fuera)]."""
+    fs = renglones_de(ls)
+    if len(fs) < 4:
+        return []
+    z = sorted(o['z'] for o in ls)[len(ls) // 2]
+    izq, der = min(o['x0'] for o in ls), max(o['x1'] for o in ls)
+    out, i, intentos, hasta = [], 0, 0, 0
+    largo = lambda c: sum(len(o['t']) for o in c)
+
+    def sirve(filas):                                            # no es una lista numerada, ni dos columnas de texto de corrido
+        k = len(filas[0])
+        if k == 2 and sum(not f[0] or bool(MARCA.match(' '.join(o['t'] for o in f[0]).strip())) for f in filas) >= .7 * len(filas):
+            return False
+        if k == 2 and len(filas) <= 3 and any(largo(f[0]) >= 130 and largo(f[1]) >= 130 for f in filas) and not (
+                largo(filas[0][0]) <= 60 and largo(filas[0][1]) <= 60 and not any(re.search(r'\d', o['t']) for c in filas[0] for o in c)):
+            return False
+        for c in filas[0]:                                       # la primera fila empieza con una frase cortada: viene de antes
+            p = c[0]['t'].strip() if c else ''
+            if largo(c) > 60 and p[:1].islower():
+                return False
+        if len(filas) == 2 and sum(bool(c) for c in filas[1]) < 2:
+            return False
+        med = [sorted(largo(f[j]) for f in filas if f[j])[sum(bool(f[j]) for f in filas) // 2] for j in range(k) if any(f[j] for f in filas)]
+        cabeza = all(largo(c) <= 60 for c in filas[0]) and sum(bool(c) for c in filas[0]) >= max(2, .6 * k)
+        return cabeza or sum(m >= 130 for m in med) < 2 or len(filas) >= 3 and max(med) < 400 and bool(filas[0][0]) and largo(filas[0][0]) < 40
+    while i < len(fs):
+        if i < hasta and intentos > 2:                           # ya se probó desde los tres primeros renglones de esta tira
+            i, intentos = hasta, 0
+            continue
+        if len(fs[i]) < 2 or max(b['x0'] - a['x1'] for a, b in zip(fs[i], fs[i][1:])) < 1.25 * z:
+            i += 1
+            continue
+        j, hs = i + 1, _blancos([fs[i]], z)
+        while j < len(fs):                                       # hasta donde siga el mismo blanco
+            if fs[j][0]['y'] - fs[j - 1][0]['y'] > 4 * z:
+                break
+            q = [(max(a, c), min(b, d)) for a, b in hs for s, e in [(min(o['x0'] for o in fs[j]), max(o['x1'] for o in fs[j]))] for c, d in _blancos([fs[j]], z) + [(izq - 1, s), (e, der + 1)] if min(b, d) - max(a, c) > .7 * z]
+            if not q:
+                break
+            hs = q
+            j += 1
+        intentos, hasta = intentos + 1 if i < hasta else 1, max(hasta, j)
+        v = fs[i:j]
+        while len(v) > 4 and (all(re.fullmatch(r'[\d\W]{1,6}', o['t']) for o in v[-1]) and v[-1][0]['y'] - v[-2][0]['y'] > 1.5 * z or len(v[-1]) == 1 and re.fullmatch(r'[\d\W]{1,6}', v[-1][0]['t']) or v[-1][0]['y'] - v[-2][0]['y'] > 2.6 * z and len(v[-1]) == 1):
+            v.pop()
+            j -= 1
+        dobles = sum(len(f) > 1 for f in v)
+        if len(v) >= 4 and dobles >= max(3, .3 * len(v)):
+            env = _envuelto(None, [dict(f=v, v=[o for f in v for o in f])], z)
+            listas = env and len(env[1]) == 1 and len(env[0]) >= 2 and all(len(x) >= 3 and sum(len(o['t']) for o in x) < 30 * len(x) for x in env[1][0])      # una figura con tres o más listas, una al lado de la otra
+            if env and (listas or len(env[1]) >= 2 and sirve(env[1]) and sum(bool(x) for f in env[1] for x in f) >= .6 * len(env[1]) * (len(env[0]) + 1)):
+                todo = [o for f in v for o in f]
+                orden = lambda c: [o['l'] for o in sorted(c, key=lambda o: (round(o['y'] / 3), o['x0']))]
+                out.append(dict(tipo='cuadro', caja=_caja(todo), filas=[[orden(c) for c in f] for f in env[1]], fuera={id(o['l']) for o in todo}))
+                i = j
+                continue
+        i += 1
+    return out
+
+
+def _marcado(v):
+    """Qué parte de lo escrito va en negrita o en cursiva."""
+    n = m = 0
+    for o in v:
+        for s in o['l']['spans']:
+            k = len(s['text'].strip())
+            w = s.get('w')
+            n += k
+            m += k * bool(int(w[4]) & 5 if w and len(w) > 4 else s.get('flags', 0) & 18 or re.search(r'bold|ital|obli|black|heavy', s.get('font') or '', re.I))
+    return m / max(1, n)
+
+
+def _encabezado(cabeza, cortas, cortes, z):
+    """Las filas del encabezado: una, o una por cada piso si tiene rayas cortas adentro. Lo que tapa varias columnas va en la primera."""
+    k = len(cortes) + 1
+    pisos = sorted({round(h[2]) for h in cortas if cabeza['y0'] + 3 < h[2] < cabeza['y1'] - 3})
+    out = []
+    for p in range(len(pisos) + 1):
+        f = [[] for _ in range(k)]
+        for o in cabeza['v']:
+            if sum(q < o['y'] - .25 * o['z'] for q in pisos) == p:
+                for j, q in _cortar(o, cortes, z, .62):
+                    f[j].append(q)
+        if any(f):
+            out.append(f)
+    return out
+
+
 def _tres_rayas(bandas, x0, x1, cortas):
     """Una tira de bandas entre rayas del mismo largo → la tabla, o None."""
     todo = [o for b in bandas for o in b['v']]
@@ -336,6 +652,18 @@ def _tres_rayas(bandas, x0, x1, cortas):
     fc = [f for b in cuerpo for f in b['f']]
     if len(fc) < (2 if cabeza else 3) or len(todo) < 6:
         return None
+    ce = cabeza if cabeza and len(cabeza['f']) <= 4 and (_marcado(cabeza['v']) > .8 or sum(len(o['t']) for o in cabeza['v']) < .5 * sum(len(o['t']) for b in cuerpo for o in b['v']) / len(cuerpo)) else None
+    env = _envuelto(ce, cuerpo if ce else bandas, z)             # si la primera banda no es un encabezado, el cuadro viene de la hoja anterior
+    if env:
+        cortes, filas = env
+        nc = len(filas)
+        if ce:
+            filas = _encabezado(ce, cortas, cortes, z) + filas
+        if len(filas) < 2:
+            return None
+        nc = len(filas) - nc
+        orden = lambda c: [o['l'] for o in sorted(c, key=lambda o: (round(o['y'] / 3), o['x0']))]
+        return dict(caja=(x0, bandas[0]['y0'], x1, bandas[-1]['y1']), filas=[[orden(c) for c in f] for f in filas], fuera={id(o['l']) for o in todo}, titulo=nc >= 1)
     cortes = _calles(fc, x0, x1, z) if len(fc) > 2 else _calles(fc + (cabeza['f'] if cabeza else []), x0, x1, z)
     if not cortes:
         return None
@@ -385,6 +713,8 @@ def _tres_rayas(bandas, x0, x1, cortas):
                 if cerca and not ancho and len(hay) < max(2, .6 * len(otras)) and all(ant[n] for n in hay) and not any(re.fullmatch(r'[\d.,%()±<>=\s*-]+', o['t']) for o in f):
                     u, w = ant[hay[0]][-1]['t'], f[0]['t']
                     junto = hay[0] > 0 or bool(re.match(r'^[a-záéíóúüñ(]', w)) or bool(CUELGA.search(u))
+                elif cerca and not ancho and hay and hay[0] > 0 and len(f) > 1 and all(ant[n] for n in hay) and all(re.fullmatch(r'\([\d.,%±=\s-]+\)', o['t']) for o in f):
+                    junto = True                                 # los desvíos, entre paréntesis abajo de cada número
             if junto:
                 for n in hay:
                     ant[n] += c[n]
@@ -414,6 +744,26 @@ def pedazo(l):
 
 
 def subfilas(celdas):
+    """Una fila de un cuadro que guarda adentro varias filas, separadas por la altura de los renglones."""
+    f = _subfilas(celdas)
+    if len(f) == 1 and not any(CARACTER.search(s['text']) for c in celdas for l in c for s in l['spans']):
+        f = _parejas(celdas) or f
+        if len(f) == 1:
+            ps = [sorted((o for o in map(pedazo, c) if o), key=lambda o: (o['y'], o['x0'])) for c in celdas]
+            hay = [n for n, v in enumerate(ps) if v]
+            z = sorted(o['z'] for v in ps for o in v)[sum(map(len, ps)) // 2] if hay else 0
+            pri = _por_primera([ps[n] for n in hay], z) if len(hay) > 1 else None
+            if pri:
+                f = []
+                for q in pri:
+                    v = [[] for _ in celdas]
+                    for n, x in zip(hay, q):
+                        v[n] = [o['l'] for o in x]
+                    f.append(v)
+    return f
+
+
+def _subfilas(celdas):
     """Una fila de un cuadro que solo tiene rayas verticales guarda adentro varias filas: se separan por la altura de los renglones.
     celdas: [[renglón, …] por columna] → [[[renglón, …] por columna], …]."""
     if sum(len(c) >= 3 for c in celdas) < 2:
@@ -447,6 +797,41 @@ def subfilas(celdas):
             v[n] = [l for s in c for l in s['ls']]
         out.append(v)
     return out
+
+
+def _parejas(celdas):
+    """Una celda por columna, con una lista de números o de palabras sueltas a la misma altura en varias de ellas: cada altura es una fila."""
+    ps = [[o for o in map(pedazo, c) if o] for c in celdas]
+    niveles = []
+    for v in ps:
+        f = []
+        for o in sorted(v, key=lambda o: o['y']):
+            if f and o['y'] - f[-1]['y'] < .4 * o['z']:
+                f[-1]['t'] += ' ' + o['t']
+            else:
+                f.append(dict(y=o['y'], t=o['t'], z=o['z']))
+        niveles.append(f)
+    cortas = [f for f in niveles if len(f) >= 3 and sorted(len(x['t']) for x in f)[len(f) // 2] <= 12 and not any(re.search(r'[a-záéíóúüñ]-$', x['t']) for x in f)]
+    mejor = []
+    for r in cortas:
+        ig = [f for f in cortas if len(f) == len(r) and all(abs(a['y'] - b['y']) < .5 * a['z'] for a, b in zip(f, r))]
+        if (len(ig), len(r)) > (len(mejor), len(mejor[0]) if mejor else 0):
+            mejor = ig
+    if len(mejor) < (2 if len([f for f in niveles if f]) < 5 else 3):
+        return None
+    ys = [sum(f[n]['y'] for f in mejor) / len(mejor) for n in range(len(mejor[0]))]
+    medio = [(a + b) / 2 for a, b in zip(ys, ys[1:])]
+    out = [[[] for _ in celdas] for _ in ys]
+    corta = junta = 0
+    for j, v in enumerate(ps):
+        v = sorted(v, key=lambda o: (o['y'], o['x0']))
+        for a, b in zip(v, v[1:]):
+            if b['y'] - a['y'] > .5 * a['z']:
+                junta += 1
+                corta += _sigue(a['t'], b['t']) and bisect.bisect(medio, a['y']) != bisect.bisect(medio, b['y'])
+        for o in v:
+            out[bisect.bisect(medio, o['y'])][j].append(o['l'])
+    return out if corta <= .08 * max(1, junta) else None
 
 
 def filas_de(ls):
@@ -730,6 +1115,75 @@ def _en_parrafo(filas, i, j, izq, der):
         return True
     b = filas[j] if j < len(filas) else None
     return bool(b and b[0]['y'] - g[0]['y'] < 1.7 * z and len(b) == 1 and b[0]['x0'] < izq + 4 * z and re.match(r'^(?:[a-záéíóúüñ(]|https?:|www\.)', b[0]['t']) and not re.search(r'[.:;!?]$', g[-1]['t']))
+
+
+# ---------------------------------------------------------------- lo que va adentro de una celda
+def medidas(filas, der=None, bordes=None):
+    """De cada columna, hasta dónde llega lo escrito y hasta dónde podría llegar; y la distancia normal entre dos renglones: ([(fin, tope)], paso).
+    filas: [[[renglón del PDF, …] por columna], …]; bordes: la raya de la derecha de cada columna, si está dibujada."""
+    n = max(map(len, filas), default=0)
+    cols = [[l for f in filas if j < len(f) for l in f[j] if not CARACTER.search(''.join(s['text'] for s in l['spans']))] for j in range(n)]
+    ini = [min((l['bbox'][0] for l in v), default=None) for v in cols]
+    fin = [max((_punta(l) for l in v), default=0) for v in cols]
+    lim, dys = [], []
+    for j in range(n):
+        sig = next((x for x in ini[j + 1:] if x is not None and x > fin[j]), der or fin[j])
+        tope = bordes[j] - 5 if bordes and j < len(bordes) else sig - 6
+        lim.append((fin[j], max(fin[j], tope), len(cols[j]), _sangria_francesa(cols[j])))
+    for f in filas:
+        for c in f:
+            ys = sorted(l['spans'][0]['origin'][1] for l in c)
+            dys += [b - a for a, b in zip(ys, ys[1:]) if b - a > 3]
+    return lim, sorted(dys)[int(.2 * len(dys))] if len(dys) > 3 else None
+
+
+def _sangria_francesa(ls):
+    """¿En esta columna cada cosa empieza contra el margen y lo que sigue va más adentro? Devuelve la x que los separa, o None."""
+    v = [(p['x0'], p['z'], bool(re.match(r'^[«“"(¿¡]*[A-ZÁÉÍÓÚÜÑ]', p['t']))) for p in map(pedazo, ls) if p and re.search(r'\w', p['t'])]
+    if len(v) < 5:
+        return None
+    z, x = sorted(q[1] for q in v)[len(v) // 2], min(q[0] for q in v)
+    fuera, dentro = [q for q in v if q[0] < x + .5 * z], [q for q in v if x + .7 * z < q[0] < x + 3.5 * z]
+    if len(fuera) < 2 or len(dentro) < 2 or len(fuera) + len(dentro) < .85 * len(v):
+        return None
+    return x + .6 * z if sum(q[2] for q in fuera) >= .8 * len(fuera) and sum(not q[2] for q in dentro) >= .55 * len(dentro) else None
+
+
+def por_items(ls, lim, paso):
+    """Los renglones de una celda (ya de arriba abajo), separados en lo que va en renglones distintos: [[renglón, …], …]. Dos renglones son de lo
+    mismo si la primera palabra del segundo no entraba en el primero."""
+    if len(ls) < 2:
+        return [ls]
+    ps = [pedazo(l) for l in ls]
+    if any(p is None or CARACTER.search(p['t']) for p in ps):
+        return [ls]
+    fin, tope, n, francesa = lim
+    gritan = not re.search(r'[a-záéíóúüñ]', ' '.join(p['t'] for p in ps))      # todo en mayúsculas: que empiece con mayúscula no dice nada
+    mayus = lambda t: not gritan and bool(re.match(r'^[«“"(¿¡]*[A-ZÁÉÍÓÚÜÑ]', t))
+    nombres = all(mayus(p['t']) and len(p['t'].split()) <= 3 and not re.search(r'[,;:\-]$', p['t']) and not CUELGA.search(p['t']) for p in ps)
+    out = [[ls[0]]]
+    for a, b, l in zip(ps, ps[1:], ls[1:]):
+        z, dy = max(a['z'], b['z']), b['y'] - a['y']
+        pal = b['t'].split(' ')[0]
+        w = (b['x1'] - b['x0']) * (len(pal) + 1) / max(1, len(b['t']))
+        corre = max(0.0, b['x0'] - a['x0']) if b['x0'] - a['x0'] < 4 * z else 0.0
+        if dy < .4 * z or re.search(r'[A-Za-záéíóúüñ]-$', a['t']):
+            nuevo = False
+        elif francesa is not None and mayus(b['t']) == (b['x0'] < francesa):
+            nuevo = b['x0'] < francesa
+        elif paso and dy > 1.3 * paso and not (_sigue(a['t'], b['t']) and dy < 1.9 * paso):
+            nuevo = True
+        elif CUELGA.search(a['t']) and not mayus(b['t']):
+            nuevo = False
+        elif n >= 4 and a['x1'] + w < fin - .5 * z - corre:
+            nuevo = True
+        else:
+            nuevo = nombres or mayus(b['t']) and not CUELGA.search(a['t']) and a['x1'] + w < tope - .5 * z - corre
+        if nuevo:
+            out.append([l])
+        else:
+            out[-1].append(l)
+    return out
 
 
 # ---------------------------------------------------------------- escribirlas

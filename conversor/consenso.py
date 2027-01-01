@@ -532,6 +532,62 @@ NUMERO = re.compile(r'^[(<>]?\d{1,4}(?:[.,:]\d+)?(?:[-–/]\d{1,4}(?:[.,:]\d+)?)
 SUELTA = re.compile(NUMERO.pattern + r'|^(?=[IVX]{2})[IVX]{2,5}(?:-[A-Z]{1,2})?[.)]?$')      # o un número romano: «III», «IV-TR»
 
 
+def _de_columna(base):
+    """Las letras sueltas que forman la primera columna de un cuadro («R», «I», «S»: los tipos de Holland): de a una por renglón, unas debajo de
+    otras, y cada una vista igual por dos lecturas. {id del renglón: qué es ahí un palito solo, «I» o «1»}. Una marca a mano en el margen está sola, o no la leen igual."""
+    al = sorted(r['al'] for r in base)[len(base) // 2] if base else 1
+    una = lambda v: nucleo(v[0][4]) if len(v) == 1 else ''
+    firmes_, flojas = [], []
+    for r in base:
+        ts = [una(v) for v in r['o'] if v]
+        if not any(ts) or sum(len(v) > 1 for v in r['o']) > sum(len(v) == 1 for v in r['o']) or min(w[2] for v in r['o'] for w in v) - r['x0'] > 3 * al or r['x1'] - r['x0'] > 3 * al:
+            continue
+        m, n = collections.Counter(t for t in ts if re.fullmatch(r'[A-ZÁÉÍÓÚÑ]|[IVX]{2,4}|\d{1,2}', t)).most_common(1)[0] if any(re.fullmatch(r'[A-ZÁÉÍÓÚÑ]|[IVX]{2,4}|\d{1,2}', t) for t in ts) else ('', 0)
+        (firmes_ if n >= 2 else flojas).append((r, m))
+    ids = {}
+    for r, m in firmes_:
+        col = [(q, t) for q, t in firmes_ if abs(q['x0'] - r['x0']) < 1.3 * al]
+        if len(col) >= 3 and sum(t.isalpha() for _, t in col) >= 2 and len({t for _, t in col}) >= 2:
+            palo = 'I' if sum(t.isalpha() for _, t in col) > .5 * len(col) else '1'      # en una columna de números, es un uno
+            ids |= {id(q): palo for q, _ in col}
+            ids |= {id(q): palo for q, m in flojas if abs(q['x0'] - r['x0']) < 1.3 * al and (sum(len(v) == 1 and len(v[0][4].strip()) == 1 for v in q['o'] if v) >= 2 or
+                    len(m) == 1 and m.isalpha() and sum(nucleo(v[0][4]).upper().startswith(m) and len(v[0][4]) < 3 for v in q['o'] if v) >= 2)}
+    return ids
+
+
+def _huecos_de_columna(lecturas, base, ids):
+    """Una letra de esa columna que ningún renglón tiene: dos lecturas vieron un solo signo en el mismo lugar, con texto al costado."""
+    col = [r for r in base if id(r) in ids]
+    uno = collections.Counter(ids.values()).most_common(1)[0][0]
+    al = sorted(r['al'] for r in col)[len(col) // 2]
+    hay = []
+    for k, ws in enumerate(lecturas):
+        for w in ws:
+            cy = (w[1] + w[3]) / 2
+            if len(w[4].strip()) != 1 or w[2] - w[0] > 1.5 * al or not any(abs(w[0] - r['x0']) < 1.3 * al for r in col) or any(
+                    abs(cy - _altura(r['eje'], (w[0] + w[2]) / 2)) < .7 * al and _sol(w[0], w[2], r['x0'], r['x1']) > -.6 * al for r in base):
+                continue
+            if any(r['x0'] > w[2] + al and abs(cy - _altura(r['eje'], r['x0'])) < .7 * al for r in base):
+                hay.append((k, w))
+    out, ya, n = {}, set(), 10_000
+    for i, (k, w) in enumerate(hay):
+        otras = [(j, u) for j, u in hay[i + 1:] if j != k and id(u) not in ya and abs((u[1] + u[3]) - (w[1] + w[3])) / 2 < .6 * al and abs(u[0] - w[0]) < al]
+        if id(w) in ya or not otras:
+            continue
+        n += 1
+        g = [(k, w)] + otras
+        ya |= {id(u) for _, u in g}
+        palo = any(u[4].strip() in ('I', 'l', '1', '|', 'í', 'i', '!', '¡', 'Í') for _, u in g)
+        for j, u in g:
+            q = list(u)
+            if palo:
+                q[4] = uno
+            out[id(q)] = (n, j, q)
+    antes = {id(r) for r in base}
+    _poner_solas(base, out, len(lecturas))
+    return {id(r): uno for r in base if id(r) not in antes}
+
+
 def _solas(lecturas, base):
     """Números de un cuadro que ningún renglón de la base pisa y que dos lecturas firmes vieron igual en el mismo lugar: {id de la palabra:
     número de celda}. Sin esto se perdían, o iban a parar al renglón de la columna de al lado (a veces, a los dos)."""
@@ -630,6 +686,15 @@ def _mancha(c, V, firme):
     return not (any(firme[k] and cf >= 60 for k, cf in buenas) or len(buenas) >= 2)
 
 
+def _romano(cel, i, r, firme):
+    """Un número romano solo en su casilla («II», «III») que la red no vio: está lejos de las otras palabras, es del alto de la letra y se leyó con seguridad."""
+    c = cel[i]
+    ws = [w for k, v in c['v'].items() if firme[k] for w in v]
+    if len(ws) != 1 or not re.fullmatch(r'[IVX]{2,4}', nucleo(ws[0][4])) or ws[0][5] < 80 or not .55 * r['al'] < ws[0][3] - ws[0][1] < 1.3 * r['al']:
+        return False
+    return all(not 0 <= j < len(cel) or min(abs(cel[j]['x1'] - c['x0']), abs(c['x1'] - cel[j]['x0'])) > 1.5 * r['al'] for j in (i - 1, i + 1))
+
+
 def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
     """lecturas: listas de palabras (la primera manda en el orden de los renglones). Devuelve (renglones, dudosas, palabras):
     cada renglón es {'t', x0, y0, x1, y1, 'b', 'd' (dudosas)}. «red»: cuál es la de la red neuronal, si está; entonces las
@@ -693,10 +758,13 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
                 base[o[0]]['o'][k].append(w)
     _faltantes(base, sueltas, V)
     _poner_solas(base, celdas, len(lecturas))
+    columna = _de_columna(base)
+    if columna:                                                  # la «I», que cada lectura ve distinta («1», «í», «|»), en la misma columna
+        columna |= _huecos_de_columna(lecturas, base, columna)
     out, dud, n, cast, corte, fin = [], 0, 0, True, '', True
     for r in base:
         vieron = [k for k, v in enumerate(r['o']) if v]
-        if len(vieron) == 1 and (len(lecturas) > 2 or red is not None) and vieron[0] != red:   # lo vio una sola lectura: rayas, sellos, letra manuscrita
+        if id(r) not in columna and len(vieron) == 1 and (len(lecturas) > 2 or red is not None) and vieron[0] != red:   # lo vio una sola lectura: rayas, sellos, letra manuscrita
             v = r['o'][vieron[0]]
             b = sum(1 for w in v if V.existe(nucleo(w[4])) == 1 and len(nucleo(w[4])) > 2)
             if b < .6 * len(v) or sum(w[5] for w in v) / len(v) < 60:
@@ -730,7 +798,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             i += 1
         prob = []
         if red is not None and red in vieron:                    # manchitas que Tesseract toma por letras y la red no vio
-            cel = [c for c in cel if red in c['v'] or not _mancha(c, V, firme)]
+            cel = [c for i, c in enumerate(cel) if red in c['v'] or not _mancha(c, V, firme) or _romano(cel, i, r, firme)]
         for c in cel:
             cs = [(' '.join(w[4] for w in c['v'][k]), sum(w[5] for w in c['v'][k]) / len(c['v'][k]), pesos[k]) if k in c['v'] else ('', 60.0, pesos[k])
                   for k in vieron]
@@ -766,11 +834,20 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
                     empieza = 2
                 n += len(q)
             ds += d
+        if id(r) in columna and len(lug) == 1:                   # «Cc», «c», «1»: es la «C», la «I»
+            v = collections.Counter()
+            for cs in prob:
+                for t, _, p in cs:
+                    if re.fullmatch(r'[A-ZÁÉÍÓÚÑ]|[IVX]{2,4}|\d{1,2}', nucleo(t)):
+                        v[columna[id(r)] if nucleo(t) in ('1', 'I') else nucleo(t)] += p
+            if v:
+                sal = [v.most_common(1)[0][0]]
+                lug = [lug[0][:2] + (sal[0],) + lug[0][3:]]
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
         cf = [c for cs in prob for (t, c, _), k in zip(cs, vieron) if t and firme[k]]      # las lecturas de ayuda, a otro tamaño, suelen venir con confianza cero
         # «xionistas.», el final de «cone-»: un renglón de un solo pedazo, que no está en el diccionario; o lo que dos lecturas vieron igual
         igual = lambda x: bool(len(nucleo(x[2])) > 2 or SUELTA.match(x[2])) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
-        sirve = lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
+        sirve = id(r) in columna or lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
         if red is not None and red in vieron and not sirve:       # una dirección de internet, o lo que Tesseract no pudo leer y la red vio con toda seguridad
             k = vieron.index(red)
             v = [(nucleo(cs[k][0]), cs[k][0], cs[k][1]) for cs in prob if cs[k][0]]
@@ -779,7 +856,7 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             iguales = lambda x: nucleo(x[2]) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2      # «EN CONTEXTO», «J. Vallejo»
             lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else [x for x in lug if SUELTA.match(x[2]) and iguales(x)]
             sal, ds = [x[2] for x in lug], 0
-        if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
+        if r['b'][1:2] == (9,) and id(r) not in columna:         # en el margen: lo que no se entiende es una anotación a mano
             q = [nucleo(x) for x in sal if len(nucleo(x)) > 1]
             if sum(1 for x in q if V.existe(x) == 1) < max(1, .7 * len(q)):
                 sal, ds = [], 0

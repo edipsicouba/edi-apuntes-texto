@@ -12,12 +12,28 @@ pymupdf.TOOLS.mupdf_display_errors(False)
 CLEAR = re.compile(r'^(?:[A-Z]{6}\+)?Fd\d{3,}')
 
 
+def _tapa(p):
+    """Algunos programas (FineReader) escriben el texto del OCR con letra común y le ponen la foto de la hoja encima: el texto está, pero
+    no se ve. Devuelve el lugar, en el orden en que se dibuja la página, de la última foto que tapa todo (-1: ninguna)."""
+    try:
+        area = p.rect.width * p.rect.height or 1
+        fotos = [i for i in p.get_image_info() if abs(pymupdf.Rect(i['bbox']) & p.rect) > .6 * area]
+        if not fotos or all(i.get('has-mask') for i in fotos):
+            return -1
+        pasos = [n for n, (t, b) in enumerate(p.get_bboxlog()) if t == 'fill-image' and abs(pymupdf.Rect(b) & p.rect) > .6 * area]
+        if len(pasos) == len(fotos):
+            pasos = [n for n, i in zip(pasos, fotos) if not i.get('has-mask')]
+        return pasos[-1] if pasos else -1
+    except Exception:
+        return -1
+
+
 def texto_visible(p):
-    """Letras que se ven en la página (sin contar la capa invisible que deja un OCR)."""
-    n = 0
+    """Letras que se ven en la página (sin contar la capa invisible que deja un OCR, ni la que quedó tapada por la foto de la hoja)."""
+    n, tapa = 0, _tapa(p)
     try:
         for s in p.get_texttrace():
-            if s.get('type') != 3 and s.get('opacity', 1) > 0:
+            if s.get('type') != 3 and s.get('opacity', 1) > 0 and s.get('seqno', tapa + 1) > tapa:
                 n += len(s.get('chars', ()))
     except Exception:
         n = len(p.get_text().strip())
@@ -43,7 +59,7 @@ def con_ocr_a_la_vista(ruta, muestra=14):
     if d.needs_pass and not d.authenticate(''):
         return False
     idx = range(len(d)) if len(d) <= muestra else sorted(set(np.linspace(0, len(d) - 1, muestra).astype(int)))
-    return any(ocr_a_la_vista(d[int(i)]) for i in idx)
+    return any(ocr_a_la_vista(d[int(i)]) or _tapa(d[int(i)]) >= 0 and es_escaneo(d[int(i)]) for i in idx)
 
 
 def cobertura_imagen(p):

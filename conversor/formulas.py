@@ -448,7 +448,7 @@ def distancia(a, b):
 def trazos(p):
     """Las rayas horizontales cortas de la página: [(x0, y, x1, raíz)]. Son rayas de fracción, techos de raíz y barras sobre una letra.
     raíz: None, o (x, y) de la punta de abajo del signo de raíz dibujado. Vacío si hay demasiadas: una tabla o un dibujo."""
-    hor, puntas = [], []
+    hor, puntas, ver = [], [], []
     try:
         for d in p.get_cdrawings():
             for it in d['items']:
@@ -458,10 +458,14 @@ def trazos(p):
                         puntas.append((x0, y0, x1, y1) if y0 < y1 else (x1, y1, x0, y0))   # de la punta de arriba a la de abajo
                 elif it[0] == 're':
                     x0, y0, x1, y1 = it[1][:4]
+                    if abs(x1 - x0) > 4 and abs(y1 - y0) > 7 and 's' in (d.get('type') or ''):      # un recuadro: sus costados
+                        ver += [(x0, min(y0, y1), max(y0, y1)), (x1, min(y0, y1), max(y0, y1))]
                 else:
                     continue
                 if abs(y1 - y0) < 1.6 and 2.5 < abs(x1 - x0) < 320:
                     hor.append((min(x0, x1), (y0 + y1) / 2, max(x0, x1)))
+                elif abs(x1 - x0) < 1.6 and abs(y1 - y0) > 7:
+                    ver.append(((x0 + x1) / 2, min(y0, y1), max(y0, y1)))
             if len(hor) > 900:
                 return []
     except Exception:
@@ -474,7 +478,10 @@ def trazos(p):
     for h in unicas:
         if any(o is not h and abs(o[1] - h[1]) < .8 and (abs(o[0] - h[2]) < 1.2 or abs(o[2] - h[0]) < 1.2) for o in unicas):
             continue                                             # sigue en otra raya: es una línea de una tabla
-        pie = next(((c, d) for a, b, c, d in puntas if abs(a - h[0]) < .9 and abs(b - h[1]) < .9 and c < a + .5 and d - b > 4), None)
+        if any(min(abs(x - h[0]), abs(x - h[2])) < 2.2 and b - 1.6 < h[1] < c + 1.6 for x, b, c in ver) or h[2] - h[0] > 30 and any(
+                o is not h and abs(o[0] - h[0]) < 2.5 and abs(o[2] - h[2]) < 2.5 and 6 < abs(o[1] - h[1]) < 90 for o in unicas):
+            continue                                             # el borde de una celda o de un recuadro, o los renglones de una tabla sin costados
+        pie = next(((c, d) for a, b, c, d in puntas if abs(a - h[0]) < .9 and abs(b - h[1]) < .9 and c < a - .1 * (d - b) and d - b > 4), None)
         out.append(h + (pie,))
     return out
 

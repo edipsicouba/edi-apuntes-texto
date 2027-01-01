@@ -172,8 +172,105 @@ def _limpio(t):
     return re.sub(r'[ \t\u00a0\u2002-\u200a\u202f\u205f\u3000]+', ' ', t).strip()
 
 
+LIGA = re.compile('[\ufb00-\ufb04] \\w')
+
+
+def _falso(a, c, x1, z):
+    """¿El espacio «c» está encima de la letra de antes? «Classiﬁ cación»: algunos programas guardan uno después de cada «ﬁ», que no se ve."""
+    return c['c'] == ' ' and a is not None and a['c'].isalpha() and c['bbox'][0] < x1 - .12 * z
+
+
 def _dict(p):
-    return [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
+    bs = [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
+    if LIGA.search(p.get_text('text', flags=FLAGS | pymupdf.TEXT_PRESERVE_LIGATURES)):
+        bs = [b for b in p.get_text('rawdict', flags=FLAGS | pymupdf.TEXT_PRESERVE_LIGATURES)['blocks'] if b['type'] == 0]
+        for b in bs:
+            for l in b['lines']:
+                for s in l['spans']:
+                    t, a, x1 = '', None, 0
+                    cs = s.pop('chars')
+                    for c, d in zip(cs, cs[1:] + [None]):
+                        if not (_falso(a, c, x1, s['size']) and '\ufb00' <= a['c'] <= '\ufb04' and (d is None or d['bbox'][0] < x1 + .1 * s['size'])):
+                            t += c['c']
+                            a, x1 = c, c['bbox'][2]
+                    s['text'] = t
+                    if cs:
+                        s['origin'] = cs[0]['origin']
+    if all(l['dir'][0] > .99 for b in bs for l in b['lines']) and not any(s['font'].endswith('GlyphLessFont') for b in bs for l in b['lines'] for s in l['spans']):
+        _pegar(bs)
+        bs = [b for b in bs if b['lines']]
+    return bs
+
+
+MARCA_ITEM = re.compile(r'\(?(?:\d{1,3}|[a-zA-Z]|[ivxIVX]{1,5})[.)\]]-?|\[\d{1,3}\]')
+LLAMADA = re.compile(r'\d{1,3}(?:\s?[,;–-]\s?\d{1,3})?|\*{1,3}')
+
+
+def _pegar(bs):
+    """El PDF guarda cada pedazo de un renglón por su lado cuando cambia la altura o la sangría, y a veces en otro orden. Acá se pegan a su
+    renglón las llamadas de nota (chicas y levantadas) y los números, las letras y las viñetas de las listas."""
+    ls = []
+    for b in bs:
+        for l in b['lines']:
+            sp = [s for s in l['spans'] if s['text'].strip()]
+            if sp:
+                m = max(sp, key=lambda s: len(s['text'].strip()))
+                u = [s['bbox'] for s in sp]
+                ls.append(dict(l=l, b=b, t=''.join(s['text'] for s in sp).strip(), z=m['size'], y=m['origin'][1], x0=min(q[0] for q in u), x1=max(q[2] for q in u),
+                               arr=min(q[1] for q in u), aba=max(q[3] for q in u), v=True))
+    filas = collections.defaultdict(list)
+    for o in ls:
+        for k in {int(o['y'] // 20), int((o['y'] - 9) // 20), int((o['y'] + 9) // 20)}:
+            filas[k].append(o)
+    cerca = lambda o: {id(x): x for k in (int(o['y'] // 20), int((o['y'] - 9) // 20), int((o['y'] + 9) // 20)) for x in filas[k] if x['v'] and x is not o}.values()
+
+    def sumar(a, o, antes=False):                                # los tramos de «o» pasan al renglón «a»
+        sa, so = [s for s in a['l']['spans']], [s for s in o['l']['spans']]
+        if antes:
+            so[-1]['text'] = so[-1]['text'].rstrip() + ' '
+        a['l']['spans'] = so + sa if antes else sa + so
+        a['x0'], a['x1'] = min(a['x0'], o['x0']), max(a['x1'], o['x1'])
+        q = a['l']['bbox']
+        a['l']['bbox'] = (a['x0'], q[1], a['x1'], q[3])
+        o['v'] = False
+        o['b']['lines'] = [l for l in o['b']['lines'] if l is not o['l']]
+
+    for o in [o for o in ls if LLAMADA.fullmatch(o['t'])]:       # las llamadas de nota
+        if not o['v']:
+            continue
+        v = [x for x in cerca(o) if o['z'] < .8 * x['z'] and .17 * x['z'] < x['y'] - o['y'] < .8 * x['z'] and len(x['t']) > 1]
+        izq = [x for x in v if -.3 * x['z'] < o['x0'] - x['x1'] < .45 * x['z'] and re.search(r'[\w.,;:)»”"\'’?!…%]$', x['t'])]
+        der = [x for x in v if -.1 * x['z'] < x['x0'] - o['x1'] < 1.3 * x['z']]
+        if not izq and not der:
+            continue
+        for s in o['l']['spans']:
+            s['text'] = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), s['text'].strip())
+            s['crudo'] = s['text']
+        if izq:
+            a = min(izq, key=lambda x: abs(o['x0'] - x['x1']))
+            a['l']['spans'][-1]['text'] = a['l']['spans'][-1]['text'].rstrip()
+            sumar(a, o)
+            sigue = [x for x in cerca(a) if abs(x['y'] - a['y']) < .12 * a['z'] and abs(x['z'] - a['z']) < .1 * a['z'] and -.3 * a['z'] < x['x0'] - a['x1'] < .9 * a['z']]
+            if sigue:                                            # y lo que queda del renglón
+                r = min(sigue, key=lambda x: x['x0'])
+                if r['l']['spans'] and not r['l']['spans'][0]['text'].startswith(' ') and r['x0'] - a['x1'] > .12 * a['z'] and not re.match(r'[.,;:)»”]', r['t']):
+                    r['l']['spans'][0]['text'] = ' ' + r['l']['spans'][0]['text']
+                a['t'] += r['t']
+                sumar(a, r)
+        else:
+            sumar(min(der, key=lambda x: x['x0']), o, True)
+    for o in ls:                                                 # los números, las letras y las viñetas de una lista
+        if not o['v'] or len(o['t']) > 7:
+            continue
+        t = ''.join(simbolos.traducir(s['text'], s['font'], True) for s in o['l']['spans']).strip()
+        if not (MARCA_ITEM.fullmatch(t) or t in tuple(simbolos.VINETA) or t in ('-', '–', '—', '·', '*')):
+            continue
+        der = [x for x in cerca(o) if abs(x['y'] - o['y']) < .3 * x['z'] and -1 < x['x0'] - o['x1'] < 4 * x['z'] and len(x['t']) > 1]
+        izq = [x for x in cerca(o) if abs(x['y'] - o['y']) < .3 * x['z'] and -1 < o['x0'] - x['x1'] < .5 * x['z']]
+        if der and not izq:
+            r = min(der, key=lambda x: x['x0'])
+            r['l']['tx'] = r['x0']
+            sumar(r, o, True)
 
 
 def _mismo_renglon(bs):
@@ -258,14 +355,17 @@ def _dict_sin(p, cajas, ocultas=()):
     """Como _dict, sin las letras que caen dentro de las fórmulas: en el lugar de cada una va su carácter (formulas.CERO + número).
     cajas: [(x0, y0, x1, y1, altura del renglón, tamaño de la letra)]; ocultas: letras que están en el PDF y no se ven."""
     M = p.rotation_matrix
-    bs = [b for b in p.get_text('rawdict', flags=FLAGS)['blocks'] if b['type'] == 0]
+    bs = [b for b in p.get_text('rawdict', flags=FLAGS | pymupdf.TEXT_PRESERVE_LIGATURES)['blocks'] if b['type'] == 0]
     primera = {}
     for ib, b in enumerate(bs):
         for il, l in enumerate(b['lines']):
             sp = []
             for s in l['spans']:
-                tramo = None
+                tramo, antes = None, None
                 for c in s['chars']:
+                    if _falso(antes, c, antes['bbox'][2] if antes else 0, s['size']) and antes['c'] in 'filf\ufb00\ufb01\ufb02\ufb03\ufb04':
+                        continue
+                    antes = c
                     q = pymupdf.Rect(c['bbox']) * M
                     if (round(q.x0, 1), round(q.y0, 1), c['c']) in ocultas:
                         tramo = None
@@ -518,9 +618,12 @@ def formulas_digitales(p, trazos=(), rayas=(), mate=True):
     with CANDADO:
         pix = p.get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
         g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
-        zs, cs, ocultas = simbolos.zonas(p, FLAGS), [], set()
+        zs, cs, ocultas, giradas = simbolos.zonas(p, FLAGS), [], set(), []
         for b in p.get_text('rawdict', flags=FLAGS)['blocks']:
             for l in b.get('lines', ()):
+                if l['dir'][0] < .9 and not p.rotation:          # un título escrito de costado en el margen no es una cuenta
+                    giradas.append(l['bbox'])
+                    continue
                 for s in l['spans']:
                     for c in s['chars']:
                         if c['c'].strip():
@@ -548,6 +651,7 @@ def formulas_digitales(p, trazos=(), rayas=(), mate=True):
                 out.append([q[0], q[1], q[6]])
         return [tuple(w) for w in out]
     vistas = [[v / k for v in q[:4]] for q in formulas.buscar(g)]
+    vistas = [q for q in vistas if not any(min(q[2], o[2]) - max(q[0], o[0]) > .3 * (q[2] - q[0]) and min(q[3], o[3]) - max(q[1], o[1]) > .3 * (q[3] - q[1]) for o in giradas)]
     for r in rayas:                                              # una fracción que la red no vio
         if not any(min(r[2], q[2]) - max(r[0], q[0]) > .5 * (r[2] - r[0]) and q[1] - 2 < (r[1] + r[3]) / 2 < q[3] + 2 for q in vistas):
             vistas.append([r[0] - 1, r[1], r[2] + 1, r[3]])
@@ -680,6 +784,12 @@ def formulas_digitales(p, trazos=(), rayas=(), mate=True):
             t = formulas.con_espacios(t, [' '.join(w[2] for w in fila(f)) for f in filas.values()], P.conocida)
             if not formulas.de_verdad(t, mate):
                 continue
+            if v:                                                # el PDF guarda las letras y las rayas: una fracción sin raya o una raíz sin su signo son una tabla o un recuadro
+                aca = [r for r in trazos if a - 2 < (r[0] + r[2]) / 2 < b + 2 and alto[0] - 1 < r[1] < alto[1] + 1]
+                if '\\frac' in t and not any(not r[3] for r in aca) or '\\sqrt' in t and not (any(r[3] for r in aca) or any(q[6] in '√' or q[7] for q in v)):
+                    continue
+                if not propia and dif[0] > max(3, .34 * sum(hay[0].values())):
+                    continue                                     # la red leyó otra cosa: no era una fórmula
             cajas.append([a, alto[0], b, alto[1], principal - .3 * al if ws and medios else eje, al])
             l = (t, m, n)
             leidas.append(l + (formulas.recorte(g, a * k - 6, alto[0] * k - 6, b * k + 6, alto[1] * k + 6) if formulas.dudosa(l) else None,))
@@ -923,6 +1033,39 @@ def _norma(t):
     return re.sub(r'[^a-zñ]', '', _sin_tilde(t.lower()))
 
 
+PAG = re.compile(r'^\W*(?:p[áa]g(?:ina|s)?\.?\s*)?(\d{1,4})\s*(?:de|/|of)\s*\d{1,4}\W*$|^\W*p[áa]g(?:ina)?\.?\s*[-–]?\s*(\d{1,4})\W*$', re.I)      # «6 de 34», «Pág. 44»
+
+
+def _de_hoja(t):
+    """El número, si el renglón es solo un número de página."""
+    m = NUM.match(t) or PAG.match(t)
+    return int(next(g for g in m.groups() if g)) if m else None
+
+
+def sacar_numeros(pags):
+    """Digital: los números de página que no están en el borde. Algunos archivos los guardan en mitad de la hoja, encima del texto: se los
+    reconoce porque van de uno en uno y están siempre en el mismo lugar."""
+    grupos = []
+    for i, q in enumerate(pags):
+        for r in [r for b in q['bs'] for r in b] if q['k'] == 'd' else ():
+            n = _de_hoja(r['t'])
+            if n is not None:
+                y = (r['y0'] + r['y1']) / 2
+                g = next((g for g in grupos if abs(g[-1][2] - y) < 12 and abs(g[-1][3] - r['x0']) < 9), None)
+                if g is None:
+                    grupos.append([(i, n, y, r['x0'], r)])
+                else:
+                    g.append((i, n, y, r['x0'], r))
+    out = {}
+    for g in grupos:
+        pares = [(a, b) for a, b in zip(g, g[1:]) if b[0] - a[0] < 4]
+        if len(g) >= 4 and len(pares) >= 3 and sum(0 < b[0] - a[0] == b[1] - a[1] for a, b in pares) >= .8 * len(pares):
+            for i, n, _, _, r in g:
+                out.setdefault(i, n)
+                pags[i]['bs'] = [b for b in ([z for z in b if z is not r] for b in pags[i]['bs']) if b]
+    return out
+
+
 def encabezados(paginas):
     """Renglones que se repiten arriba o abajo de muchas páginas (título del libro, autor, capítulo)."""
     c = collections.Counter()
@@ -951,10 +1094,10 @@ def sacar_bordes(bs, alto, repetidos):
     """Saca de la página los encabezados repetidos y el número de página. Devuelve (bloques, número impreso o None)."""
     fuera, numero = set(), None
     for r in _bordes(bs, alto):
-        m = NUM.match(r['t'])
-        if m:
+        n = _de_hoja(r['t'])
+        if n is not None:
             fuera.add(id(r))
-            numero = int(m.group(1))
+            numero = n
             continue
         k = _norma(r['t'])
         if 4 <= len(k) <= 110 and any(k == q or (abs(len(k) - len(q)) <= 6 and
@@ -986,13 +1129,85 @@ def _corte_a_proposito(b, i, der, ancho):
     return not re.search(r'[,;]$', a['t']) and hueco > entra + .2 * ancho and not re.search(r'(?:^|\s)(?:de|del|la|el|los|las|y|e|o|en|a|por|con|para|que|se|al|un|una|su|sus|no|es)$', a['t'])
 
 
+def _francesa(bs):
+    """La sangría francesa de cada bloque (bibliografías, listas: el primer renglón de cada ítem va afuera y los que siguen, adentro):
+    la x de adentro, o None. Si un bloque solo no alcanza para saberlo, se mira cómo van los otros de la página."""
+    v = []
+    for b in bs:
+        alto = max(1, sorted(r['y1'] - r['y0'] for r in b)[len(b) // 2])
+        izq = min(r['x0'] for r in b)
+        ds = sorted(r['x0'] for r in b if izq + .8 * alto < r['x0'] < izq + 8 * alto)
+        x = ds[len(ds) // 2] if ds else None
+        if x is None or sum(abs(z - x) < .5 * alto for z in ds) < .8 * len(ds) or sum(izq + .5 * alto < r['x0'] < izq + .8 * alto for r in b) > .2 * len(b):
+            v.append((None, izq, x, alto))
+            continue
+        si = no = 0
+        for a, r in zip(b, b[1:]):
+            fin = FIN.search(a['t'])
+            if r['x0'] < izq + .5 * alto:
+                no += not fin                                    # afuera, en mitad de la oración: es un párrafo común
+            elif abs(r['x0'] - x) < .5 * alto:
+                si += (not fin) + (a['x0'] > izq + .8 * alto)    # adentro, en mitad de la oración o después de otro de adentro
+        v.append((True if si and si > 3 * no else None if si or no else False, izq, x, alto))
+    return [x if s or s is False and any(t and abs(i - izq) < alto and abs(y - x) < .6 * alto for t, i, y, _ in v) else None for s, izq, x, alto in v]
+
+
+def _por_items(bs):
+    """Digital: el PDF corta los bloques donde cambia la sangría, y en una bibliografía eso cae en mitad de cada ítem. Los bloques seguidos
+    de una columna que van con sangría francesa se vuelven a cortar: uno por ítem."""
+    dy = [r['y0'] - a['y0'] for b in bs for a, r in zip(b, b[1:]) if r['y0'] > a['y0'] + 2]
+    dy += [q[0]['y0'] - b[-1]['y0'] for b, q in zip(bs, bs[1:]) if 2 < q[0]['y0'] - b[-1]['y0'] < 2.6 * (b[-1]['y1'] - b[-1]['y0'])]
+    dy.sort()
+    if len(dy) < 3:
+        return bs
+    paso = dy[len(dy) // 2]
+    out, i = [], 0
+    while i < len(bs):
+        j, izq = i, min(r['x0'] for r in bs[i])
+        while j + 1 < len(bs):
+            a, r = bs[j][-1], bs[j + 1][0]
+            al = max(1, a['y1'] - a['y0'])
+            if not (.5 * al < r['y0'] - a['y0'] < 1.22 * paso + 1 and abs(a['c'] - r['c']) < .08 * max(a['c'], r['c']) and abs(min(x['x0'] for x in bs[j + 1]) - izq) < 6 * al and a['n'] == r['n']):
+                break
+            j += 1
+            izq = min(izq, min(x['x0'] for x in bs[j]))
+        tira = [r for b in bs[i:j + 1] for r in b]
+        x = _francesa([tira])[0] if j > i and len(tira) >= 3 else None
+        if x is None:
+            out += bs[i:j + 1]
+        else:
+            act = []
+            for a, r in zip([None] + tira, tira):
+                if act and r['x0'] < izq + .5 * (r['y1'] - r['y0']) and (FIN.search(a['t']) or re.match(r'^[^a-záéíóúüñ]', r['t'])):
+                    out.append(act)
+                    act = []
+                act.append(r)
+            out.append(act)
+        i = j + 1
+    return out
+
+
+def _margen(r, todos):
+    """Hasta dónde llega el texto en la columna del renglón."""
+    alto = max(1, r['y1'] - r['y0'])
+    return max((x['x1'] for x in todos if abs(x['x0'] - r['x0']) < 5 * alto and abs(x['c'] - r['c']) < .15 * max(x['c'], r['c'])), default=r['x1'])
+
+
+def _no_entraba(a, r, der):
+    """¿El renglón «a» está lleno? La primera palabra de «r» no entraba en lo que sobró hasta el margen."""
+    w = r['t'].split(' ')[0]
+    return a['x1'] + (r['x1'] - r['x0']) * (len(w) + 1) / max(1, len(r['t'])) > der + .15 * (a['y1'] - a['y0'])
+
+
 def parrafos(bs, cuerpo=None):
     """Junta los renglones en párrafos: [{'t', 'tit'}]. Une las palabras cortadas por el guion."""
     out = []
     cortes = [0, 0]
+    if cuerpo:
+        bs = _por_items(bs)
     pasos = sorted(r['y0'] - a['y0'] for b in bs for a, r in zip(b, b[1:]) if r['y0'] > a['y0'] + 2)
     paso = pasos[len(pasos) // 2] if len(pasos) >= 4 else 0      # de un renglón al que sigue, en casi toda la página
-    for b in bs:
+    for b, adentro in zip(bs, _francesa(bs)):
         izq = sorted(r['x0'] for r in b)[len(b) // 4]
         der = max(r['x1'] for r in b)
         ancho = max(1, der - izq)
@@ -1007,8 +1222,13 @@ def parrafos(bs, cuerpo=None):
                 alto = max(1, a['y1'] - a['y0'])
                 corto = a['x1'] < der - .18 * ancho                      # el renglón de antes no llega al margen
                 sangria = r['x0'] > izq + .9 * alto and r['x0'] < izq + .35 * ancho and a['x0'] <= izq + .9 * alto
-                if FIN.search(a['t']) and (corto or sangria):
+                if adentro is not None and r['x0'] > adentro - .5 * alto and a['y1'] > r['y0'] - .9 * alto and not (
+                        corto and FIN.search(a['t']) and re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"]', r['t']) and not _no_entraba(a, r, der)):
+                    pass                                                 # sangría francesa: sigue el mismo ítem
+                elif FIN.search(a['t']) and (corto or sangria or adentro is not None):
                     nuevo = True
+                elif adentro is not None and a['x0'] > adentro - .5 * alto and re.match(r'^[A-ZÁÉÍÓÚÑ0-9¿¡«“"—–-]', r['t']) and not re.search(r'[-,]$|(?:^|\s)(?:de|del|la|el|los|las|y|e|o|en|a|por|con|para|and|of|the|in|&)$', a['t']):
+                    nuevo = True                                         # otro ítem, aunque el de antes termine sin punto (una dirección web)
                 elif abs(r['c'] - a['c']) > .22 * max(r['c'], a['c']) and cuerpo:
                     nuevo = True
                 elif not r.get('tam') and a['n'] != r['n'] and (corto or a['n'] and act['n']) and re.match(rf'^[^{LET}]*[A-ZÁÉÍÓÚÑ¿¡]', r['t']):
@@ -1023,7 +1243,8 @@ def parrafos(bs, cuerpo=None):
                 elif r.get('tam') and _corte_a_proposito(b, i, der, ancho):
                     nuevo = aparte = True
             if nuevo:
-                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'), it=cursiva.de_renglon(r), sep=aparte,
+                act = dict(t=r['t'], c=r['c'] * len(r['t']), l=len(r['t']), n=r['n'], ren=1, y0=r['y0'], y1=r['y1'], chico=r.get('tam'), it=cursiva.de_renglon(r), sep=aparte, pri=r, ult=r, fr=adentro is not None,
+                           cont=i == 0 and adentro is not None and r['x0'] > adentro - .5 * max(1, r['y1'] - r['y0']),
                            mar=isinstance(r.get('b'), tuple) and r['b'][1:2] == (red.MARGEN,))
                 out.append(act)
             else:
@@ -1033,9 +1254,11 @@ def parrafos(bs, cuerpo=None):
                 act['n'] = act['n'] and r['n']
                 act['ren'] += 1
                 act['y1'] = r['y1']
+                act['ult'] = r
                 act['it'] = act['it'] + cursiva.de_renglon(r)
     # un bloque que sigue la oración del anterior
     fin = []
+    todos = [r for b in bs for r in b]
     for q in out:
         q['c'] /= max(1, q['l'])
         if fin and not q['sep']:
@@ -1043,9 +1266,19 @@ def parrafos(bs, cuerpo=None):
             sigue = re.match(rf'^[{notas.CIFRA}]{{0,3}}\s*[a-záéíóúüñ(,;]', q['t']) and not FIN.search(a['t']) and not INCISO.match(q['t'])
             guion = re.search(rf'[{LET}]-$', a['t']) and re.match(r'^[a-záéíóúüñ]', q['t'])
             tope = .25 if a['chico'] is None or q['chico'] is None else .12 if min(a['ren'], q['ren']) > 1 else .17
+            if cuerpo and not sigue and not guion and q['chico'] is None and a['n'] == q['n'] and not INCISO.match(q['t']) and not re.match(rf'^[{simbolos.VINETA}\-–—]\s|^\d{{1,3}}[.)]', q['t']):
+                u, r = a['ult'], q['pri']                        # digital: el PDF corta un bloque cuando cambia la sangría
+                al = max(1, u['y1'] - u['y0'])
+                item = INCISO.match(a['t']) or re.match(rf'^[{simbolos.VINETA}]\s', a['t'])
+                if u['y0'] + .5 * al < r['y0'] < u['y1'] + .45 * al and abs(u['c'] - r['c']) < .08 * u['c'] and (not FIN.search(a['t']) or item and a['pri']['x0'] + .5 * al < r['x0']) and \
+                        -.5 * al < r['x0'] - a['pri']['x0'] < 5 * al and _no_entraba(u, r, _margen(r, todos)):
+                    sigue = True
+            if q['cont'] and a['fr'] and not guion and not INCISO.match(q['t']) and not re.match(rf'^[{simbolos.VINETA}\-–—]\s', q['t']):
+                sigue = True                                     # el bloque empieza adentro: viene del ítem de antes
             if (sigue or guion) and a['mar'] == q['mar'] and a['ren'] >= 1 and abs(a['c'] - q['c']) < tope * max(a['c'], q['c']):
                 a['t'] = _unir(a['t'], q['t'], cortes)
                 a['ren'] += q['ren']
+                a['ult'] = q['ult']
                 a['it'] = a['it'] + q['it']
                 a['n'] = a['n'] and q['n']
                 continue
@@ -1442,9 +1675,10 @@ def armar(pags, castellano=True):
                 for b in q['bs']:
                     for r in b:
                         r['t'] = sentido.de_mac(r['t'])
-    for q in pags:
+    sueltos = sacar_numeros(pags) if len(pags) >= 4 else {}
+    for i, q in enumerate(pags):
         q['bs'], n = sacar_bordes(q['bs'], q['alto'], rep)
-        nums.append(n)
+        nums.append(sueltos.get(i, n))
     # cuerpo de letra del texto (solo páginas digitales: en un escaneo el tamaño no es confiable)
     c = collections.Counter()
     for q in pags:

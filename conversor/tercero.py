@@ -13,6 +13,7 @@ tilde la ponen los otros dos o el diccionario."""
 import collections
 import difflib
 import os
+import random
 import re
 import threading
 
@@ -197,6 +198,12 @@ def _casa(v, w, antes, sigue, t):
 
 
 VARIANTES = ((.18, .72, True), (.1, .95, False), (0.0, .72, False), (.35, .85, False))      # margen, alto, desenfocada
+# Para controlar después a ojo, en textos de verdad, cuántas de las que se dan por buenas están mal: una de cada tantas se guarda con su
+# recorte. 12 y 13: las confirmaron dos o tres lectores; 14: el diccionario; 16: las comunes, que el lector rápido vio igual. Las que salieron de
+# quince lecturas (15) se guardan todas.
+MUESTRA = {12: 800, 13: 800, 14: 600, 16: 8000}
+if os.environ.get('MUESTRA_TODO'):                       # pruebas: muchas más
+    MUESTRA = {12: 8, 13: 8, 14: 8, 16: 60}
 SEGURAS, MUCHAS = 7, 40                                  # confirmaciones de 15 que alcanzan; palabras por hoja que se miran tantas veces
 
 
@@ -211,6 +218,16 @@ def revisar(rs, g, k, V, altura, X, completa=False):
     mostrar con otros cuatro recortes: quince lecturas de la misma palabra."""
     import cv2
     casos, ims, sin = [], [], []
+    az = random.Random(len(rs) * 7919 + sum(len(r['l']) for r in rs))
+
+    def guardar(r, j, n, vio, ex, lect=(), c=0.0, listo=False):
+        """La palabra con su recorte y lo que vio cada uno; el número queda anotado en «como»."""
+        x0, x1, t, _, como = r['l'][j]
+        ws = [q[2] for q in r['l']]
+        como['duda'] = len(sin)
+        sin.append(dict(n=n, vio=vio, ex=ex, lect=list(lect), c=round(c, 1), antes=' '.join(ws[max(0, j - 4):j]), sigue=' '.join(ws[j + 1:j + 5]),
+                        im=recorte(g, k, r, x0, x1, altura), **(dict(listo=True) if listo else {})))
+
     for r in rs:                                                 # «afectiva; Sobre ella» en una sola pieza: palabra por palabra
         al, l = max(3.0, r.get('tam') or (r['y1'] - r['y0'])), []
         for q in r['l']:
@@ -253,6 +270,8 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             if not _casa(nuc(v), nuc(r['l'][j][2]), antes_de(r, j), vecina(r, j + 1), r['l'][j][2]):
                 casos.append((r, j))
                 ims.append(im)
+            elif not az.randrange(MUESTRA[16]):
+                guardar(r, j, 16, [], [v], listo=True)
     if not casos:
         return cuenta, sin
     casa = lambda i, v: _casa(nuc(v), nuc(casos[i][0]['l'][casos[i][1]][2]), antes_de(*casos[i]), vecina(casos[i][0], casos[i][1] + 1), casos[i][0]['l'][casos[i][1]][2])
@@ -297,6 +316,9 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             faltan.append((i, base, [v for v, _ in vio]))
         else:
             cuenta[4 if dic else min(3, n)] += 1
+            cat = 14 if dic else 10 + min(3, n)
+            if not az.randrange(MUESTRA[cat]):
+                guardar(r, j, cat, base, [v for v, _ in vio], listo=True)
     mirar = faltan[:MUCHAS]
     if mirar:                                                    # otra vez, con otros recortes
         otras, de = [], []
@@ -344,15 +366,12 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             cuenta[5] += 1
             como['n'], como['tta'] = 2, True
             r['l'][j] = (x0, x1, listo, False, como)
+            guardar(r, j, 15, list(dict.fromkeys(base)), vio, lect, c, listo=True)
             continue
         cuenta[min(1, n)] += 1
-        como['duda'] = len(sin)
         t = mejor
         r['l'][j] = (x0, x1, t, True, como)
-        ws = [q[2] for q in r['l']]
-        al = max(3.0, r.get('tam') or (r['y1'] - r['y0']))
-        sin.append(dict(n=min(1, n), vio=list(dict.fromkeys(base)), ex=vio, lect=lect, c=round(c, 1), antes=' '.join(ws[max(0, j - 4):j]), sigue=' '.join(ws[j + 1:j + 5]),
-                        im=recorte(g, k, r, x0, x1, altura)))
+        guardar(r, j, min(1, n), list(dict.fromkeys(base)), vio, lect, c)
     for r in {id(r): r for r, _ in casos}.values():
         r['t'] = ' '.join(q[2] for q in r['l'])
     for r in rs:
@@ -593,7 +612,8 @@ def con_el_texto(pags):
         for b in q.get('bs') or ():
             for r in b:
                 for w in r.get('l') or ():
-                    if len(w) < 6 and ' ' not in w[2]:
+                    buena = len(w) < 6 or w[5][1] < len(q.get('sin') or ()) and q['sin'][w[5][1]].get('listo')
+                    if buena and ' ' not in w[2]:
                         c = BORDES.match(w[2]).group(2)
                         if len(c) > 3 and c.isalpha():
                             sabe[nuc(c)][c] += 1
@@ -623,10 +643,10 @@ def con_el_texto(pags):
                             nueva = ('' if a[:1] in ('¿', '¡') and '?' not in z and '!' not in z else a) + (f[0].upper() + f[1:] if c[:1].isupper() else f) + z
                     if nueva is None:
                         continue
-                    r['l'][j] = (w[0], w[1], nueva, False) + tuple(w[4:5])
+                    r['l'][j] = (w[0], w[1], nueva, False) + tuple(w[4:6])
                     q['conf'][min(1, u['n'])] -= 1
                     q['conf'][5] += 1
-                    u['listo'] = True
+                    u['listo'], u['n'] = True, 15
                     hechas += 1
                     cambio = True
                 if cambio:

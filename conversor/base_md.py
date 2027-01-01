@@ -43,7 +43,8 @@ MINIMO = 15                                             # menos palabras que est
 OCR_MAX_SEG = float(os.environ.get('OCR_MAX_SEG', '5400'))   # tope de OCR por archivo
 CONS_MAX_SEG = float(os.environ.get('CONS_MAX_SEG', '14000'))
 PESO_RED = float(os.environ.get('PESO_RED', '1.6'))      # cuánto vale el voto de la red neuronal al lado del de Tesseract
-MAX_PALABRAS = int(os.environ.get('MAX_PALABRAS', '60'))   # palabras sin confirmar por texto que vale la pena mirar una por una
+MAX_PALABRAS = int(os.environ.get('MAX_PALABRAS', '60'))   # palabras sin confirmar por texto que siempre vale la pena mirar una por una
+MAX_PARTE, MAX_FILAS, ALTO_TIRA = .04, 2400, 16000          # si son más, mientras no pasen de 4 de cada 100; el alto que admite una imagen .webp
 PAQUETE_MB = float(os.environ.get('PAQUETE_MB', '22'))    # texto sin comprimir por paquete
 FLAGS = pymupdf.TEXT_PRESERVE_WHITESPACE | pymupdf.TEXT_MEDIABOX_CLIP
 
@@ -1475,38 +1476,46 @@ CURSIVA = re.compile(r'(?<![\w*\\])\*(?=[^\s*])[^*\n]+?(?<=[^\s\\])\*(?![\w*])')
 
 
 def sin_confirmar(ps, pags, id_):
-    """(tira con los recortes de las palabras en duda, {id, d: [[página, párrafo, palabra, texto, confirmaciones, qué vieron, qué
-    vieron los nuevos, antes, después, alto donde empieza, ancho]]}), para que alguien las lea y se corrijan en el .md. Si son
-    muchas no se guardan: ese texto necesita otra lectura, no que lo miren palabra por palabra."""
+    """(tira con los recortes de las palabras en duda, {id, an, d: [[página, párrafo, palabra, texto, confirmaciones, qué vieron, qué
+    vieron los nuevos, antes, después, alto donde empieza, ancho]]}), para que alguien las mire y se corrijan en el .md. Las que
+    tienen de 12 para arriba en «confirmaciones» se dan por buenas: van para controlar. La tira tiene una o más columnas de «an»
+    píxeles de ancho; el alto lleva sumado 16.000 por cada columna. Si las dudosas son muchas no se guarda nada: ese texto
+    necesita otra lectura, no que lo miren palabra por palabra."""
     n = sum(1 for q in pags for u in q.get('sin') or [] if not u.get('listo'))
     fo = [(p, i, l) for p, q in enumerate(pags) for i, l in enumerate(q.get('form') or []) if len(l) > 3 and l[3] is not None]
-    if n > MAX_PALABRAS or not n and not fo:
+    total = sum(len(r['t'].split()) for q in pags if q['k'] == 'c' for b in q['bs'] for r in b)
+    hay = any(q.get('sin') for q in pags) or fo
+    if n > MAX_PALABRAS and n > MAX_PARTE * total or not hay:
         return None
-    filas, ims, y, vistas = [], [], 0, set()
-    for p, i, l in fo[:MAX_PALABRAS]:                            # las fórmulas en duda: [página, -1, número, LaTeX, seguridad, …, alto donde empieza, ancho, alto]
-        filas.append([p, -1, i, l[0], round(l[1], 2), [], [], '', '', y, l[3].shape[1], l[3].shape[0]])
+    filas, ims, vistas = [], [], set()
+    for p, i, l in fo[:5 * MAX_PALABRAS]:                        # las fórmulas en duda: [página, -1, número, LaTeX, seguridad, …, alto donde empieza, ancho, alto]
+        filas.append([p, -1, i, l[0], round(l[1], 2), [], [], '', '', 0, l[3].shape[1], l[3].shape[0]])
         ims.append(l[3])
-        y += l[3].shape[0]
     for p, x in enumerate(ps):
         for k, q in enumerate(x):
             for (pg, d), w in sorted(cursiva.dudas(q['t'], q.get('it') or ()).items(), key=lambda z: z[1]):
                 u = pags[pg]['sin'][d] if pg < len(pags) and pags[pg].get('sin') and d < len(pags[pg]['sin']) else None
-                if not u or (pg, d) in vistas:
+                if not u or (pg, d) in vistas or len(filas) >= MAX_FILAS:
                     continue
                 vistas.add((pg, d))
-                im = u['im']
-                filas.append([p, k, w, notas.visible(q['t'].split(' ')[w]), u['n'], u['vio'][:5], u['ex'], notas.visible(u['antes']), notas.visible(u['sigue']), y, im.shape[1]])
-                ims.append(im)
-                y += im.shape[0]
+                filas.append([p, k, w, notas.visible(q['t'].split(' ')[w]), u['n'], u['vio'][:5], u['ex'], notas.visible(u['antes']), notas.visible(u['sigue']), 0, u['im'].shape[1]])
+                ims.append(u['im'])
     if not ims:
         return None
-    a = np.full((y, max(i.shape[1] for i in ims)), 255, np.uint8)
+    an, y, c, lugar = max(i.shape[1] for i in ims), 0, 0, []
     for f, i in zip(filas, ims):
-        a[f[9]:f[9] + i.shape[0], :i.shape[1]] = i
+        if y + i.shape[0] > ALTO_TIRA:
+            y, c = 0, c + 1
+        lugar.append((c, y))
+        f[9] = y + ALTO_TIRA * c
+        y += i.shape[0]
+    a = np.full((max(y + i.shape[0] for (_, y), i in zip(lugar, ims)), an * (c + 1)), 255, np.uint8)
+    for (c, y), i in zip(lugar, ims):
+        a[y:y + i.shape[0], c * an:c * an + i.shape[1]] = i
     from PIL import Image
     b = io.BytesIO()
     Image.fromarray((np.round(a / 85) * 85).astype(np.uint8)).save(b, 'WEBP', lossless=True, quality=80, method=4)
-    return b.getvalue(), dict(id=id_, d=filas)
+    return b.getvalue(), dict(id=id_, an=an, d=filas)
 
 
 def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
@@ -1644,8 +1653,12 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
                      lec=dict(collections.Counter(q.get('lec', 0) for q in pags if q['k'] == 'c')), solas=sum(1 for q in pags if q.get('sola')),
                      quedan=sum(1 for q in pags if q.get('queda')))
     if cons and tercero.hay():                                   # las palabras que nadie confirmó: dónde quedaron y cómo se ven
-        datos['palabras'] = sin_confirmar(ps, pags, id_)
-        datos['npal'] = len(datos['palabras'][1]['d']) if datos['palabras'] else sum(1 for q in pags for u in q.get('sin') or [] if not u.get('listo'))
+        try:
+            datos['palabras'] = sin_confirmar(ps, pags, id_)
+        except Exception as e:                                   # los recortes son una ayuda: el texto sale igual
+            datos['palabras'], datos['sin_tira'] = None, f'{type(e).__name__}: {str(e)[:80]}'
+        datos['npal'] = sum(1 for q in pags for u in q.get('sin') or [] if not u.get('listo'))
+        datos['mirar'] = sum(1 for f in datos['palabras'][1]['d'] if f[4] < 2) if datos['palabras'] else 0      # las que van en la tira
     fallas = [q['falla'] for q in pags if q.get('falla')]
     if fallas:
         datos['fallas'] = fallas[:5]

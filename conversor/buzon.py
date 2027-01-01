@@ -6,6 +6,7 @@ están compartidos con enlace) y le entregan los resultados al buzón, que los g
 import base64
 import hashlib
 import os
+import random
 import time
 
 import requests
@@ -31,7 +32,7 @@ def _pedir(datos, intentos=4):
             if k == intentos - 1:
                 raise
             print(f'  buzón: reintento ({type(e).__name__})', flush=True)
-        time.sleep(10 * (k + 1))
+        time.sleep(random.uniform(6, 14) * (k + 1))
     raise RuntimeError('el buzón no respondió')
 
 
@@ -242,29 +243,66 @@ def lista_base():
     return j['textos'], j['catedras']
 
 
-def bajar_publico(id_, destino, tope=1 << 30):
-    """Baja cualquier archivo de la biblioteca pública por su enlace, como lo baja la web."""
+_freno = [0.0]                                     # hasta qué hora no pedirle más a Google por el enlace (cada proceso lleva la suya)
+MB_BUZON = 25                                      # lo más grande que entrega el buzón de una vez
+via = motivo = ''                                  # por dónde vino el último archivo, o por qué no vino
+
+
+def _por_enlace(url, destino, tope):
+    """Un intento por el enlace público: «ok», «grande» o la razón por la que no se pudo."""
+    try:
+        with requests.get(url, stream=True, timeout=300) as r:
+            html = 'html' in r.headers.get('content-type', '')
+            if r.status_code != 200 or html:
+                return f'HTTP {r.status_code}' + (' con una página' if html else '')
+            n = 0
+            with open(destino, 'wb') as f:
+                for trozo in r.iter_content(1 << 20):
+                    f.write(trozo)
+                    n += len(trozo)
+                    if n > tope:
+                        return 'grande'
+            return 'ok' if n else 'vacío'
+    except requests.RequestException as e:
+        return type(e).__name__
+
+
+def bajar_publico(id_, destino, tope=1 << 30, mb=0):
+    """Baja cualquier archivo de la biblioteca pública por su enlace, como lo baja la web.
+
+    El 31/12/2026, a la hora de empezar, Google dejó de entregarles archivos sin cuenta a las veinte máquinas y 1.200 textos
+    quedaron salteados. Desde entonces, si el enlace no responde, el archivo se pide al buzón, que lo lee con la cuenta del EDI."""
+    global via, motivo
     if LOCAL:
         import shutil
         shutil.copy(os.path.join(LOCAL, id_), destino)
         return True
     url = f'https://drive.usercontent.google.com/download?id={id_}&export=download&confirm=t'
-    for k in range(4):
-        try:
-            with requests.get(url, stream=True, timeout=300) as r:
-                if r.status_code == 200 and 'html' not in r.headers.get('content-type', ''):
-                    n = 0
+    prueba = os.environ.get('TANDA', '').startswith('prueba')        # las pruebas empiezan por el buzón: es lo que hay que probar
+    entra = (mb or 0) <= MB_BUZON
+    for k in range(6 if entra else 3):
+        if (time.time() >= _freno[0] or not entra) and not (prueba and entra and k == 0):
+            r = _por_enlace(url, destino, tope)
+            if r == 'ok':
+                via = 'enlace'
+                return True
+            motivo = r
+            if r == 'grande':
+                return False
+            _freno[0] = time.time() + random.uniform(900, 1500)
+            print(f'  Google no entrega por el enlace ({r}): {"sigo por el buzón" if entra else "espero"}', flush=True)
+        if entra:
+            try:
+                datos = _pedir({'accion': 'bajar', 'id': id_}, intentos=3).get('datos')
+                if datos:
                     with open(destino, 'wb') as f:
-                        for trozo in r.iter_content(1 << 20):
-                            f.write(trozo)
-                            n += len(trozo)
-                            if n > tope:
-                                return False
-                    if n:
-                        return True
-        except requests.RequestException:
-            pass
-        time.sleep(8 * (k + 1))
+                        f.write(base64.b64decode(datos))
+                    via = 'buzón'
+                    return True
+                entra, motivo = False, motivo + ' y no entra por el buzón'
+            except (requests.RequestException, ValueError, RuntimeError) as e:
+                motivo = f'buzón: {type(e).__name__} {str(e)[:60]}'
+        time.sleep(random.uniform(15, 30) * (k + 1))
     return False
 
 

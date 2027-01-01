@@ -956,8 +956,8 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
         ruta += '.' + cual[1]
         if not buzon.bajar_exportado(id_, cual[0], cual[1], ruta):
             raise IOError('no se pudo bajar')
-    elif not buzon.bajar_publico(id_, ruta, (3 if cons else 1) << 30):
-        raise IOError('no se pudo bajar')
+    elif not buzon.bajar_publico(id_, ruta, (3 if cons else 1) << 30, item.get('mb') or 0):
+        raise IOError('no se pudo bajar: ' + buzon.motivo)
     with open(ruta, 'rb') as f:
         magia = f.read(8)
     idioma = item.get('idioma') or ('fra' if item['usos'][0].get('clave') == 'PS-839' else 'spa')
@@ -1100,7 +1100,9 @@ def uno(args):
     cons = os.environ.get('LECTURA', '') == 'consenso'
     with tempfile.TemporaryDirectory() as tmp:
         try:
+            buzon.via = ''
             md, datos = convertir(item, tmp, limite, con_ocr, cons)
+            datos['via'] = buzon.via
             estado = 'ok'
         except ValueError as e:
             md, datos, estado = None, {}, 'no: ' + str(e)[:80]
@@ -1186,6 +1188,10 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
                                                        claves=[u.get('clave', '') for u in x['usos']])
                 paq.sumar(id_, md, fila)
                 cuenta[fila['estado'].split(':')[0]] += 1
+                if fila.get('via') == 'buzón':
+                    cuenta['por el buzón'] += 1
+                if 'no se pudo bajar' in fila['estado']:
+                    cuenta[fila['estado'].split('bajar: ')[-1][:40]] += 1
                 t = fila.get('tipos', '')
                 print(f"{fila['estado'].split(':')[0]:6} {id_} {len(t)} págs. {collections.Counter(t).most_common(4) if t else ''} "
                       f"{fila.get('seg', 0)} s", flush=True)

@@ -32,8 +32,8 @@ def como_pdf(item, tmp):
         if not buzon.bajar_exportado(id_, 'document' if tipo == 'Google Doc' else 'spreadsheets', 'pdf', ruta):
             raise IOError('no se pudo bajar')
         return ruta
-    if not buzon.bajar_publico(id_, ruta, 3 << 30):
-        raise IOError('no se pudo bajar')
+    if not buzon.bajar_publico(id_, ruta, 3 << 30, item.get('mb') or 0):
+        raise IOError('no se pudo bajar: ' + buzon.motivo)
     with open(ruta, 'rb') as f:
         magia = f.read(8)
     if magia.lstrip()[:4] == b'%PDF':

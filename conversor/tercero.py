@@ -432,7 +432,7 @@ def revisar(rs, g, k, V, altura, X, completa=False):
                 s1 = nuc(d[0])
                 vista = s1 in de_base or sum(formas[s1].values()) >= 2
                 leida = BORDES.match(formas[q].most_common(1)[0][0]).group(2) if q else ''
-                if d[1] >= 3 and not vista and q in de_base and m >= 9 and not (V.existe(leida) < 1 and V.X.z.get(d[0].lower(), 0) >= 3.2):
+                if d[1] >= 3 and not vista and q in de_base and m >= 9 and not (V.existe(leida) < 1 and V.X and V.X.z.get(d[0].lower(), 0) >= 3.2):
                     mejor = con_signos(t, next(y for x in base for y in [BORDES.match(x).group(2)] if nuc(y) == q), formas)   # «uránico»: lo leyeron todos, y el diccionario decía «tiránico»
                 elif d[1] >= 3:
                     listo = nueva
@@ -441,7 +441,7 @@ def revisar(rs, g, k, V, altura, X, completa=False):
             elif c >= SEGURAS or compuesta(t, todas, V):
                 listo = t
             unanime = de_base == {nuc(t)} and len(base) >= 2     # Tesseract y la red vieron lo mismo
-            if listo is None and unanime and c >= 5 and len(propio) > 2 and V.existe(propio) == 1 and (V.X.z.get(propio.lower(), 0) >= 2.6 or usada_afuera(propio, V)):
+            if listo is None and unanime and c >= 5 and len(propio) > 2 and V.existe(propio) == 1 and (not V.X or V.X.z.get(propio.lower(), 0) >= 2.6 or usada_afuera(propio, V)):
                 listo = t
             raro = bool(re.search(r'[a-záéíóúñ][A-ZÁÉÍÓÚÑ]{2}|[A-ZÁÉÍÓÚÑ]{2}[a-záéíóúñ][A-ZÁÉÍÓÚÑ]', propio))
             if listo is None and q and len(q) >= 4 and q != nuc(t) and q in de_base and m >= 10 and not propio.isupper() and propio.isalpha() and (

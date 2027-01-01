@@ -250,6 +250,44 @@ def _partir(s, cs, subs):
     return out
 
 
+def _cortar_en_rayas(p, bs, cuadros):
+    """Una fila de números que el PDF guarda de corrido («13 11 13 10 16») se corta en las rayas del cuadro, si caen en los blancos."""
+    letras = None
+    for cu in cuadros:
+        for b in bs:
+            for l in b['lines']:
+                q = l['bbox']
+                if l['dir'][0] < .99 or q[2] < cu.caja[0] or q[0] > cu.caja[2] or not cu.caja[1] - 2 < (q[1] + q[3]) / 2 < cu.caja[3] + 2:
+                    continue
+                out, corta = [], False
+                for s in l['spans']:
+                    x0, y0, x1, y1 = s['bbox']
+                    y, al = (y0 + y1) / 2, max(1, s['size'])
+                    xs = [x for x in cu.xs[1:-1] if x0 + 1.5 < x < x1 - 1.5 and cu.celda(x - 3, y) != cu.celda(x + 3, y)] if s['text'].strip() and s.get('origin') else ()
+                    if not xs:
+                        out.append(s)
+                        continue
+                    if letras is None:
+                        letras = [(c['bbox'][0], c['bbox'][2], c['origin'][1], c['c']) for z in p.get_text('rawdict', flags=FLAGS)['blocks'] if z['type'] == 0 for r in z['lines'] for t in r['spans'] for c in t['chars']]
+                    cs = sorted(c for c in letras if abs(c[2] - s['origin'][1]) < .6 and x0 - .6 <= (c[0] + c[1]) / 2 <= x1 + .6 and c[3].strip())
+                    if ''.join(c[3] for c in cs) != re.sub(r'\s', '', s.get('crudo', s['text'])):
+                        out.append(s)
+                        continue
+                    k = [0] + [n for x in xs for n in [next((n for n, c in enumerate(cs) if (c[0] + c[1]) / 2 > x), 0)] if n and cs[n - 1][1] <= x + .12 * al and cs[n][0] >= x - .12 * al] + [len(cs)]
+                    if len(k) < 3:
+                        out.append(s)
+                        continue
+                    corta = True
+                    for a, z in zip(k, k[1:]):
+                        if z > a:
+                            g = cs[a:z]
+                            t = ''.join((' ' if n and c[0] - g[n - 1][1] > .17 * al else '') + c[3] for n, c in enumerate(g))
+                            out.append({**s, 'text': t + ' ', 'bbox': (g[0][0], y0, g[-1][1], y1), 'origin': (g[0][0], s['origin'][1])})
+                            out[-1].pop('crudo', None)
+                if corta:
+                    l['spans'] = out
+
+
 def _dict(p):
     bs = [b for b in p.get_text('dict', flags=FLAGS)['blocks'] if b['type'] == 0]
     if not bs:
@@ -665,6 +703,9 @@ def _dict_sin(p, cajas, ocultas=()):
     return [b for b in bs if b['lines']]
 
 
+SUBE = str.maketrans('0123456789', '₀₁₂₃₄₅₆₇₈₉')
+
+
 def _spans(sp):
     """Texto de un renglón digital. Las cifras voladas (llamadas de nota, potencias) quedan marcadas para no confundirse con
     la palabra a la que van pegadas. Las letras de símbolos (viñetas, griegas) salen con su signo."""
@@ -677,6 +718,9 @@ def _spans(sp):
             n = sum(simbolos.ancho(c, a['font']) for c in a['crudo']) * a['size']
             if b['bbox'][0] - a['bbox'][0] - n > .17 * a['size']:
                 a['text'] += ' '
+    for a, b in zip(sp, sp[1:]):                                 # un subíndice: «X₁», «H₀», «CO₂»
+        if re.fullmatch(r'\d{1,2}\s*', b['text']) and not b['flags'] & 1 and re.search(r'[^\W\d_)\]]$|[)\]]$', a['text']) and b['size'] <= .82 * a['size'] and a.get('origin') and b.get('origin') and -.03 * a['size'] <= b['origin'][1] - a['origin'][1] < .5 * a['size']:
+            b['text'] = b['text'].translate(SUBE)
     if not any(s['flags'] & 1 for s in sp):
         return ''.join(s['text'] for s in sp)
     c = collections.Counter()
@@ -692,7 +736,7 @@ def _spans(sp):
             t = re.sub(r'[-−–]\s?', '⁻', t.strip()).translate(str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹'))      # «x⁻¹»
         elif s['flags'] & 1 and s['size'] < .93 * cuerpo and re.fullmatch(r'\s*0\d\s*', t):
             t = t.translate(str.maketrans('0123456789', '⁰¹²³⁴⁵⁶⁷⁸⁹'))       # «n⁰⁵ 9 y 10»: no es una llamada de nota
-        elif s['flags'] & 1 and s['size'] < .93 * cuerpo and not (sigue.isalpha() and not t.endswith(' ')) and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
+        elif s['flags'] & 1 and s['size'] < .93 * cuerpo and not (sigue.isalpha() and not t.endswith(' ') and (sigue.islower() or ''.join(out)[-1:].isalpha())) and re.fullmatch(r'\s*(?:\d{1,3}|\*{1,3})(?:\s?[,;–-]\s?\d{1,3})*\s*', t):
             t = re.sub(r'[\d*]', lambda m: notas.propio(m.group()), t)
         out.append(t)
     return ''.join(out)
@@ -910,6 +954,7 @@ def _con_tablas(p, base, repetidas=frozenset()):
         return _poner_tabla(base, len(tabs) - 1, caja, fuera)
 
     dibujados = tablas.con_lineas(hor, ver, _subrayas(p))
+    _cortar_en_rayas(p, base, dibujados)
     for t in tablas.de_reglas(hor, _subrayas(p), base, [cu.caja for cu in dibujados]):
         base = poner('cuadro', t['caja'], t['filas'], t['fuera'], titulo=t['titulo'])
     for cu in dibujados:
@@ -1777,6 +1822,14 @@ def _termina(a, r, cerca, largos):
     return not any(abs(z['x1'] - a['x1']) < .26 * alto for z in cerca if z is not a) and r['y0'] > a['y0'] + .5 * alto
 
 
+def _parejos(b, i, der):
+    """Los renglones de arriba y de abajo llegan todos justo al margen y el de antes no: ahí termina un párrafo."""
+    a = b[i - 1]
+    al = max(1, a['y1'] - a['y0'])
+    v = [abs(z['x1'] - der) < .1 * al for z in b[max(0, i - 3):i - 1] + b[i:i + 3] if not z['t'].endswith('-')]
+    return a['x1'] < der - .6 * al and len(v) >= 2 and sum(v) >= max(2, .66 * len(v)) and b[i - 2 if i > 1 else i]['x1'] > der - .1 * al
+
+
 def _corrido(a, r, largos):
     """¿El renglón «a» va corrido a la derecha de la hoja (un autor, una fecha) y el que sigue, no?"""
     alto = max(1, a['y1'] - a['y0'])
@@ -1796,11 +1849,21 @@ def alinear(ps, bs, ancho):
         return
     largo = max(r['x1'] - r['x0'] for r in todos)
     largos = [r for r in todos if r['x1'] - r['x0'] > .6 * largo and r['x1'] - r['x0'] > .22 * ancho]
+    cajas = collections.defaultdict(list)
+    for r in todos:
+        if isinstance(r.get('celda'), tuple) and r['celda'][0] == 'recuadro':
+            cajas[r['celda']].append(r)
     for q in ps:
         rs = q.get('rs') or ()
         if not rs or len(rs) > 14:
             continue
         x0, x1, al = min(r['x0'] for r in rs), max(r['x1'] for r in rs), max(1.0, rs[0]['y1'] - rs[0]['y0'])
+        caja = [r for r in cajas.get(rs[0].get('celda'), ()) if not any(r is z for z in rs)] if isinstance(rs[0].get('celda'), tuple) else ()
+        if len(caja) >= 3:                                       # un título al medio de su recuadro
+            a, d = min(r['x0'] for r in caja), max(r['x1'] for r in caja)
+            if len(rs) < 4 and all(abs((r['x0'] + r['x1']) / 2 - (a + d) / 2) < .02 * (d - a) for r in rs) and all(r['x0'] - a > .08 * (d - a) for r in rs) and sum(r['x1'] - r['x0'] > .8 * (d - a) for r in caja) >= 2:
+                q['al'] = 'c'
+                continue
         col = [r for r in largos if min(r['x1'], x1) - max(r['x0'], x0) > .5 * (x1 - x0) and not any(r is z for z in rs)]
         if len(col) >= 3:
             a, d = sorted(r['x0'] for r in col)[len(col) // 6], sorted(r['x1'] for r in col)[-1 - len(col) // 6]
@@ -1816,7 +1879,7 @@ def alinear(ps, bs, ancho):
         ss = collections.Counter(round(z[0]['x0'] - a) for z in ([x['rs'] for x in ps if x.get('rs')]) if .8 * al < z[0]['x0'] - a < .16 * w)
         sang = next((s for s, n in ss.most_common(1) if n >= 2), 0)
         # el lugar donde empiezan otros renglones es una sangría, no una alineación
-        sangria = lambda r: sum(1 for z in todos if abs(z['x0'] - r['x0']) < .2 * al and not any(z is k for k in rs)) >= 3
+        sangria = lambda r: sum(1 for z in todos if abs(z['x0'] - r['x0']) < .2 * al and abs(z['c'] - r['c']) < .1 * r['c'] and bool(z['n']) == bool(r['n']) and not any(z is k for k in rs)) >= 3
         if re.match(rf'^(?:[{simbolos.VINETA}–—-]\s|\d{{1,3}}[.)]\s|[a-z][.)]\s)', q['t']):
             continue
         if sang and len(rs) < 5 and all(abs((r['x0'] + r['x1']) / 2 - (a + sang + d) / 2) < .004 * w for r in rs) and any(r['x0'] - a > 1.3 * sang for r in rs):
@@ -1831,6 +1894,15 @@ def alinear(ps, bs, ancho):
             q['al'] = 'd'
         elif x0 - a > .34 * w and not any(sangria(r) for r in rs) and (len(rs) > 1 or x1 > a + .9 * w) and not re.match(r'^\(?[ivx\d]{1,4}\)', q['t']):
             q['al'] = 'd'                                        # un epígrafe: un bloque corrido hacia la derecha
+    for a, q in zip(ps, ps[1:]):                                 # «Lugar: … Fuerza Aérea Argentina.» | «Belisario Roldán 4651»: un renglón lleno y otro, los dos al medio
+        for u, v in ((a, q), (q, a)):
+            x, y = u.get('rs') or (), v.get('rs') or ()
+            if u.get('al') or v.get('al') != 'c' or len(x) != 1 or len(y) > 2 or not y:
+                continue
+            x, y = x[0], y[0] if u is q else y[0]
+            al = max(1.0, x['y1'] - x['y0'])
+            if abs(x['c'] - y['c']) < .05 * x['c'] and bool(x['n']) == bool(y['n']) and 0 < abs(x['y0'] - y['y0']) < 1.7 * al and abs((x['x0'] + x['x1']) / 2 - (y['x0'] + y['x1']) / 2) < .45 * al:
+                u['al'] = 'c'
 
 
 def _titulo_subrayado(b, i, corto):
@@ -2008,6 +2080,8 @@ def parrafos(bs, cuerpo=None, ritmo=None):
                     nuevo = aparte = True                                # un renglón corto y sin punto, después de un punto y antes de un blanco: un subtítulo
                 elif justo and re.match(r'^[^a-záéíóúüñ]', r['t']) and not cuelga and _termina(a, r, b[max(0, i - 2):i - 1] + b[i:i + 1], largos):
                     nuevo = aparte = True                                # justificado: el renglón de antes no llega al margen
+                elif cuerpo and FIN.search(a['t']) and re.match(r'^[A-ZÁÉÍÓÚÑ¿¡«“"]', r['t']) and _parejos(b, i, der):
+                    nuevo = aparte = True                                # lo mismo en un solo bloque justificado, aunque el resto de la hoja no lo esté
                 elif cuerpo and re.match(r'^[^a-záéíóúüñ]', r['t']) and not cuelga and _corrido(a, r, largos):
                     nuevo = aparte = True                                # un renglón a la derecha (autor, fecha) y lo que sigue
                 elif re.match(r'^[^a-záéíóúüñ]', r['t']) and not cuelga and (_en_punta(a, r, hoja, lleno) or cuerpo and _en_punta(a, r, hoja, lleno, b[max(0, i - 2):i - 1] + b[i + 1:i + 2])):
@@ -2148,6 +2222,8 @@ def _unir(a, b, cortes):
     if re.search(r'\d[-–]$', a) and re.match(r'\d', b):       # «313-» «319»
         return a + b
     if re.search(r'(?:https?://|www\.)\S*[-/_=?&%~+]$', a) and re.match(r'[\w/%&=?#~+-]', b) or re.search(r'(?:https?://|www\.)\S*\.$', a) and re.match(r'[a-z\d]', b):      # una dirección web partida
+        return a + b
+    if re.search(r'\S/\S*[-/_]$', a) and re.match(r'^[\w./%-]+\.(?:html?|pdf|php|aspx?|docx?)\b', b):      # «…/105-» «ifps-research-report.html»
         return a + b
     u = re.search(r'(?:^|\s)\S*(?:https?://|www\.)(\S*)$', a)
     if u and re.match(r'^[\w%&=?#~/+.-]+$', b.split(' ')[0]) and re.search(r'[?=&%]', u.group(1)) and (re.search(r'\d|[?=&%/_]|[a-z][A-Z]', b.split(' ')[0]) or re.search(r'[?&]\w+=\w{1,20}$', a) and re.fullmatch(r'[a-z]{2,}', b)):      # «…/view?usp=sh» «aring&id=…»
@@ -2654,6 +2730,45 @@ def _soffice(ruta, a, tmp):
     return f if os.path.exists(f) else None
 
 
+def de_word(ruta):
+    """(texto en Markdown, cuántas fotos tiene) de un .docx. Si el archivo está raro, lo lee pandoc."""
+    from . import word
+    try:
+        ps, fo, fotos = word.leer(ruta)
+        rotas = sum(_sanar(q) for q in ps)                       # si venía de un PDF, las palabras cortadas son muchas: «directa mente»
+        if rotas >= 3:
+            for q in ps:
+                _sanar(q, True)
+        v = [notas.visible(formulas.escribir(_md(q), fo)) for q in ps]
+        t = '\n\n'.join(x for x in v if x.strip())
+        if t.strip():
+            return unicodedata.normalize('NFC', t), fotos
+    except (ValueError, KeyError, TypeError, AttributeError, IndexError, zipfile.BadZipFile) as e:
+        print('Word raro:', type(e).__name__, flush=True)
+    return _pandoc(ruta, 'docx'), 0
+
+
+def _sanar(q, todas=False):
+    """Un Word hecho a partir de un PDF: la viñeta «·» y las palabras partidas por un espacio («disca pacidad»). Devuelve cuántas juntó."""
+    if q.get('tabla'):
+        return sum(_sanar(x, todas) for f in q['tabla']['filas'] for c in f for x in c)
+    q['t'] = PUNTO_LISTA.sub('• ', q['t'])
+    P, ws, out = palabras(), q['t'].split(' '), []
+    for w in ws:
+        m, n = re.search(rf'(?:^|[^{LET}])([{LET}]{{2,}})$', out[-1]) if out else None, re.match(rf'([a-záéíóúüñ]{{2,}})', w)
+        if m and n:
+            x, y = m.group(1), n.group(1)
+            sabe = P.conocida(x) and P.conocida(y)
+            if len(x + y) >= 5 and P.conocida(x + y) and (not sabe or todas and y in SUFIJOS and len(y) > 3):
+                out[-1] += w
+                continue
+        out.append(w)
+    n = len(ws) - len(out)
+    if n:
+        q['t'] = ' '.join(out)
+    return n
+
+
 def _pandoc(ruta, de):
     r = subprocess.run(['pandoc', '-f', de, '-t', 'gfm-raw_html', '--wrap=none', ruta], capture_output=True, text=True, timeout=300)
     t = re.sub(r'!\[[^\]]*\]\([^)]*\)', '', r.stdout)
@@ -2783,16 +2898,22 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
                         filas.append('| ' + ' | '.join(c) + ' |')
             cuerpo = '\n'.join(filas)
         else:
-            cuerpo = _pandoc(con, 'docx')
+            cuerpo, fotos = de_word(con)
         cuerpo = simbolos.con_y('\n'.join(SUAVE.sub('', simbolos.llanas(simbolos.traducir(x, '', True))) for x in cuerpo.split('\n')))
         n, raras, mez, sig = medir(cuerpo)
-        if n < 5 and clase in ('docx', 'doc', 'rtf'):        # un Word que solo tiene fotos: se lee como PDF
+        if clase in ('docx', 'doc', 'rtf') and (n < 5 or n < 45 * fotos):      # un Word que solo tiene fotos (de un libro, por ejemplo): se lee como PDF
             pdf = _soffice(con, 'pdf', tmp)
-        else:
+        if not pdf:
             datos = dict(paginas=1, tipos='d', w=[n], r={0: dict(raras)} if raras else {}, m={0: mez[:60]} if mez else {},
                          s=[sig], sim=[len(SIN_SIGNO.findall(cuerpo))], cortes=[0, 0], mayus=mayusculas(cuerpo), idioma=idioma_de(cuerpo), clase=clase,
                          de_donde='archivo original')
             md = re.sub(r'\n{3,}', '\n\n', cabecera(item, datos) + '\n' + cuerpo + '\n')
+            if cons and os.environ.get('CON_FICHAS') and clase in ('docx', 'doc', 'rtf'):
+                try:
+                    from . import fichas
+                    datos['ficha'] = fichas.de_word(_soffice(con, 'pdf', tmp), id_)
+                except Exception as e:
+                    datos['sin_ficha'] = type(e).__name__
             datos.update(seg=round(time.time() - t0, 1), letras=len(cuerpo))
             return md, datos
     if clase in ('pptx', 'ppt'):

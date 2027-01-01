@@ -297,6 +297,8 @@ def escribir(t, leidas):
         l, fin = re.match(r'(?s)(.*?)((?<!\\)[.,;:]*)$', l).groups()
         if t[m.end():m.end() + 1] in tuple('.,;:)]'):
             fin = ''
+        if len(re.findall(r'=|\\sim|\\neq|<|>|\\leq|\\geq', l)) >= 2:          # «X₁ ~ N(μ₁, σ₁) y X₂ ~ N(μ₂, σ₂)»: esa «y» es una palabra
+            l = re.sub(r'(?<=[)\]}\d])\s*y\s*(?=[A-Z\\])', lambda _: r'\text{ y }', l)
         return ('$$' + l + '$$' if sola else '$' + l + '$' + fin) if l else '…'
     return CARACTER.sub(una, t)
 

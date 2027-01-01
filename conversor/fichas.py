@@ -147,6 +147,29 @@ def de_texto(pdf, pags, crudas, datos, id_):
     return b, dict(id=id_, pag=n, de=tot, w=an, h=al, r=_partes([(x0 / W, y0 / H, x1 / W, y1 / H, s) for x0, y0, x1, y1, s in crudas[n]]))
 
 
+def de_word(pdf, id_):
+    """La ficha de un Word: la hoja con más cosas para mirar (cuadros, negritas, ítems, notas), como la muestra LibreOffice."""
+    if not pdf:
+        return None
+    d, v = pymupdf.open(pdf), []
+    for k, p in enumerate(d):
+        n = len(p.get_text('words'))
+        if n < 25:
+            continue
+        ss = [s for b in p.get_text('dict')['blocks'] for l in b.get('lines', ()) for s in l['spans'] if s['text'].strip()]
+        letras = len({(s['flags'] & 19, round(s['size'])) for s in ss})
+        rayas = len(p.get_drawings())
+        v.append((min(1.0, n / 240) + .14 * min(7, letras) + .05 * min(8, rayas) + .03 * min(10, sum(len(s['text'].strip()) == 1 and not s['text'].strip().isalnum() for s in ss)), -k))
+    if not v:
+        return None
+    n = -max(v)[1]
+    g, rs = pagina(d[n], 'd')
+    tot = len(d)
+    d.close()
+    b, an, al = _webp(g)
+    return b, dict(id=id_, pag=n, de=tot, w=an, h=al, r=_partes(rs))
+
+
 def ficha(item, tmp):
     import cv2
     n, como = item['pag'], item['como']

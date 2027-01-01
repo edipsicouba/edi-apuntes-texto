@@ -16,7 +16,7 @@ ESCALON = .3                                             # y, si es una foto chi
 CAMBIO = 2.6                                             # lo que cuesta pasar de derecha a cursiva entre dos palabras
 ES = re.compile(r'ital|obli|kursiv|slant|cursiv|(?:^|[-,])(?:it|bi|boldit|medit|lightit|semiboldit)(?:$|[-,\d])', re.I)
 _NUC = re.compile(r'[^\w]')
-PALOS = re.compile(r'[bdfghijklmnpqrtuáíúñüA-Z0-9]')         # letras con un trazo derecho: «yo» no dice nada
+PALOS = re.compile(r'[bdfghijklmnpqrtuáíúñüBDEFHIJKLMNPRTUÉÍÚÑ0-9]')         # letras con un trazo derecho: «yo» no dice nada, y «SV» parece inclinada
 
 
 def nuc(w):
@@ -75,9 +75,14 @@ def medir(g, cajas):
     return out
 
 
-def decidir(med, renglones, k=6.0, piso=-.08):
-    """Por tramo de renglones seguidos, el reparto más verosímil entre palabras derechas y cursivas (Viterbi)."""
+def decidir(med, renglones, k=6.0, piso=-.08, textos=None):
+    """Por tramo de renglones seguidos, el reparto más verosímil entre palabras derechas y cursivas (Viterbi). Una palabra sola
+    en cursiva («el *input*») alcanza cuando se despega de todas las derechas de la hoja."""
     out = [False] * len(med)
+    v = sorted(m for m, p in med if p >= 1.6)
+    centro = v[len(v) // 2] if v else -.25
+    ancho = max(.06, 1.48 * sorted(abs(m - centro) for m in v)[len(v) // 2]) if v else .1
+    firme = max(.1, centro + 4.2 * ancho)
     i = 0
     while i < len(med):
         j = i
@@ -85,7 +90,7 @@ def decidir(med, renglones, k=6.0, piso=-.08):
             j += 1
         D, C, tr = 0.0, -CAMBIO, []
         for m, p in med[i:j]:
-            v = max(-4.0, min(4.0, k * (m - piso) * p * 2))
+            v = max(-7.0, min(12.0 if m >= firme else 4.0, k * (m - piso) * p * 2))
             d2, c2 = max((D, 0), (C - CAMBIO, 1)), max((C, 1), (D - CAMBIO, 0))
             tr.append((d2[1], c2[1]))
             D, C = d2[0] - v / 2, c2[0] + v / 2
@@ -93,6 +98,17 @@ def decidir(med, renglones, k=6.0, piso=-.08):
         for q in range(j - 1, i - 1, -1):
             out[q] = bool(e)
             e = tr[q - i][e]
+        q = i
+        while q < j:                                             # «*acting out* es»: en la punta de un tramo, las que no dicen nada van derechas
+            z = q
+            while z < j and out[z]:
+                z += 1
+            for lado in (range(q, z), range(z - 1, q - 1, -1)):
+                for w in lado:                                   # un número solo tampoco: «*Anuario*, 12»
+                    if med[w][1] > 0 and (not textos or any(x.isalpha() for x in textos[w])):
+                        break
+                    out[w] = False
+            q = max(z, q + 1)
         i = j
     return out
 
@@ -152,7 +168,7 @@ def en_hoja(rs, tess, hoja, altura):
             lug.append((i, j))
     if len(cajas) < 8:
         return
-    si = decidir(medir(g, cajas), ren)
+    si = decidir(medir(g, cajas), ren, textos=[c[4] for c in cajas])
     if sum(si) > .75 * len(si) and len(si) > 60:                 # toda la hoja inclinada: es la letra del libro, o una foto torcida
         si = [False] * len(si)
     n = len(si)

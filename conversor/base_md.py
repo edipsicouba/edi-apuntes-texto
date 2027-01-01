@@ -96,7 +96,7 @@ class Palabras:
         x = w.lower().replace('’', "'")
         r = self.cache.get(w)
         if r is None:
-            r = self.cache[w] = self._conocida(w, x)
+            r = self.cache[w] = x not in consenso.NUNCA and (x in consenso.VIEJAS or bool(consenso.UIDO.fullmatch(x)) or self._conocida(w, x))
         return r
 
     def _conocida(self, w, x):
@@ -699,7 +699,12 @@ def por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
             dx, dy = -dy, dx
         vieja = []
         if capa:
+            sen = sentido_de(p)                                  # «Fotocopiar sin autorización es un delito», parado en el margen: cada palabra caía en un renglón
+            paradas = [l['bbox'] for b in _dict(p) for l in b['lines'] for d in [(round(l['dir'][0]), round(l['dir'][1]))]
+                       if sen and 0 in d and d[0] * sen[0] + d[1] * sen[1] == 0]
             for w in p.get_text('words'):
+                if any(c[0] <= (w[0] + w[2]) / 2 <= c[2] and c[1] <= (w[1] + w[3]) / 2 <= c[3] for c in paradas):
+                    continue
                 q = pymupdf.Rect(w[:4]) * p.rotation_matrix
                 vieja.append([q.x0, q.y0, q.x1, q.y1, w[4], 85.0, (w[5], 0, w[6])])
     giro = {(1, 0): 0, (0, -1): -1, (0, 1): 1, (-1, 0): 2}.get((dx, dy), 0)

@@ -36,8 +36,20 @@ def leer(png, modelo, dpi, extra, idioma='spa', psm='3'):
             continue
         x, y, w, h = (int(v) for v in f[6:10])
         t = f[11].strip().replace('ﬁ', 'fi').replace('ﬂ', 'fl')
+        if h > 2.2 * w and sum(c.isalnum() for c in t) >= 3:     # una palabra de costado, o una raya: no es de este renglón
+            continue
         out.append([x * k, y * k, (x + w) * k, (y + h) * k, t, max(0.0, float(f[10])), (int(f[2]), int(f[3]), int(f[4]))])
-    return out
+    return sin_paradas(out)
+
+
+def sin_paradas(ws):
+    """Las palabras, sin las que están escritas de costado en el margen: son altas y les toca la mitad del ancho por letra."""
+    v = [w for w in ws if sum(c.isalnum() for c in w[4]) >= 4]
+    if len(v) < 12:
+        return ws
+    ancho = sorted((w[2] - w[0]) / len(w[4]) for w in v)[len(v) // 2]
+    alto = sorted(w[3] - w[1] for w in v)[len(v) // 2]
+    return [w for w in ws if not (sum(c.isalnum() for c in w[4]) >= 3 and (w[2] - w[0]) / len(w[4]) < .52 * ancho and w[3] - w[1] > 1.1 * alto)]
 
 
 def renglones(ws):
@@ -63,6 +75,15 @@ FECHA = re.compile(r'^\W*(?:1[6-9]|20)\d\d[a-k]\W*$')
 FECHA5 = re.compile(r'^\W*(?:1[6-9]|20)\d\d\d\W*$')
 PARTES = re.compile(rf"^([^\w{L}]*)(.*?)([^\w{L}]*)$", re.S)
 PUNTOS = re.compile(r"[.·•…_\-=—]{5,}|(?:[.·•…=—] ?){7,}")
+
+
+# Tildes de la ortografía de antes, que los libros traen y el diccionario no: «se rió», «ésa», «construído». No se tocan.
+VIEJAS = set('''rió lió fió pió guió crió frió ciñó riñó guión truhán ión huí huís fié lié rié crié guié vió dió fué fuí ví dí ésa ésas ése ésos
+    ésta éstas éste éstos aquél aquélla aquéllas aquéllos sólo jesuíta jesuítas jesuítico oíd reír'''.split())
+UIDO = re.compile(r'\w+uíd[oa]s?')
+NUNCA = {'ésto': 'esto', 'éso': 'eso', 'aquéllo': 'aquello'}       # estas no llevaron tilde nunca: es una mota
+NOMBRES = '''barbara baron vera millon latin hare angel angeles leon salmon carbon alem parr guardian rie lei implico abarco intentare
+    defini citara efectuo actue cubito pharmakon defusion ecrits principe'''.split()        # «Millon», «Hare», «Vera»: apellidos y otros idiomas
 
 
 class Voto:
@@ -619,7 +640,10 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
             ds += d
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
         cf = [c for cs in prob for t, c, _ in cs if t]
-        if buenas < 2 and (not cf or sum(cf) / len(cf) < 72):
+        # «xionistas.», el final de «cone-»: un renglón de un solo pedazo, que no está en el diccionario; o lo que dos lecturas vieron igual
+        igual = lambda x: len(nucleo(x[2])) > 2 and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
+        sirve = lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
+        if buenas < 2 and (not cf or sum(cf) / len(cf) < 72) and not sirve:
             lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3] if buenas else []
             sal, ds = [x[2] for x in lug], 0
         if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
@@ -683,7 +707,9 @@ class Lexico:
                     self.esq[k] = w
         with gzip.open(os.path.join(os.path.dirname(__file__), 'tildes.json.gz'), 'rt', encoding='utf-8') as f:
             self.til = json.load(f)                                      # palabras que en los textos digitales van siempre con tilde
-        self.til.update(titulo='título', limite='límite')
+        self.til.update(titulo='título')
+        for w in NOMBRES:
+            self.til.pop(w, None)
         self.dic = {}
         self.vec = {}
         for k, w in self.esq.items():
@@ -721,6 +747,10 @@ class Lexico:
     def _nucleo(self, c, firme):
         if len(c) < 3:
             return c
+        if c.lower() in VIEJAS or UIDO.fullmatch(c.lower()):
+            return c
+        if c.lower() in NUNCA:
+            return self._forma(c, NUNCA[c.lower()])
         if re.search(r'[a-záéíóúñ]I(?=[a-záéíóúñ]|$)', c):               # «VictorIa»
             for q in 'il':
                 d = re.sub(r'(?<=[a-záéíóúñ])I(?=[a-záéíóúñ]|$)', q, c)

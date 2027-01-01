@@ -32,7 +32,7 @@ import zipfile
 import numpy as np
 import pymupdf
 
-from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, notas, rasgos, red, sentido, simbolos, subrayado, tablas, tercero
+from . import buzon, cajas as cajas_, clasificar, consenso, cursiva, formulas, hojas, notas, rasgos, red, sentido, simbolos, subrayado, tablas, tercero
 
 pymupdf.TOOLS.mupdf_display_errors(False)
 
@@ -1406,6 +1406,7 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
             pix = p.get_pixmap(dpi=dpi, colorspace=pymupdf.csGRAY)
             g = np.frombuffer(pix.samples, np.uint8).reshape(pix.h, pix.w).copy()
         g = np.rot90(g, giro).copy() if giro else g
+        rasgos.aclarar(g, dpi / 72)                              # una franja negra con letra blanca se da vuelta
         for m in marcas:                                         # las llamadas de nota, tapadas: ya están leídas
             x0, y0, x1, y1 = (v * dpi / 72 for v in m['caja'])
             notas.borrar(g, (x0, x1, y0, y1), max(1, dpi // 150))
@@ -1515,8 +1516,10 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
     except Exception:
         if DEPURA is not None:
             raise
+    rayas = None
     try:
         rasgos.capitular(rs, consenso._altura)
+        rayas = rasgos.dibujo(*hoja, rs) if hoja else None
     except Exception:
         if DEPURA is not None:
             raise
@@ -1527,7 +1530,7 @@ def _por_consenso(p, tmp, idioma='spa', capa=True, mate=None):
         bs, orde = nb, True
     tx = ' '.join(r['t'] for r in rs)
     ok = sum(1 for w in PALABRA.findall(tx) if len(w) > 2 and (X.existe(w) if X else P.conocida(w)))
-    return dict(bs=bs, dud=dud, conf=conf, sin=sin, form=leidas, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas, giro=giro)
+    return dict(bs=bs, dud=dud, conf=conf, sin=sin, form=leidas, arr=arr, buenas=ok, lecturas=len(ls), orde=orde, red=con_red, dist=dist, notas=n_notas, giro=giro, rayas=rayas, mide=(alto, ancho) if giro % 2 else (ancho, alto))
 
 
 def ocr(im_png, tmp, idioma='spa', psm='3'):
@@ -2056,6 +2059,11 @@ def parrafos(bs, cuerpo=None, ritmo=None, vista=None):
                 nuevo = True
             if act is not None and not nuevo and GUION.match(r['t']) and GUION.match(act['t']) and r['t'][0] == act['t'][0] and abs(r['x0'] - act['pri']['x0']) < .6 * max(1, r['y1'] - r['y0']) and not re.search(r'[,;]?\s\w{1,3}$', b[i - 1]['t'].rstrip('-')[-5:]):
                 nuevo = True                                             # «− Afirmación», «− Negación»: otro ítem con el mismo guion
+            if vista and act is not None and re.fullmatch(r'\(?[\dA-Za-z]{1,3}[.)]|[•*–—-]', b[i - 1]['t']) and abs(r['y0'] - b[i - 1]['y0']) < .5 * max(1, r['y1'] - r['y0']) and r['x0'] > b[i - 1]['x1']:
+                act['t'] = act['t'] + ' ' + r['t']               # «4)» y, muy separado, lo que dice el ítem
+                act.update(c=act['c'] + r['c'] * len(r['t']), l=act['l'] + len(r['t']), n=r['n'], ult=r, pri=dict(act['pri'], tx=r['x0'], h=r.get('h')), it=act['it'] + cursiva.de_renglon(r))
+                act['rs'] = [dict(act['rs'][0], h=r.get('h')), r] if len(act['rs']) == 1 else act['rs'] + [r]
+                continue
             abierto = cuerpo and act is not None and not nuevo and act['t'][-400:].count('(') > act['t'][-400:].count(')') and re.match(r'^[^()]{0,60}\)', r['t']) and not MARCA_DE_ITEM.match(r['t']) or act is not None and re.match(r'^(?:[/,;)\]]|[»”](?!\s))', r['t']) and r['y0'] > b[i - 1]['y0']
             if cuerpo and act is not None and not nuevo and not abierto and MARCA_DE_ITEM.match(r['t']) and FIN.search(b[i - 1]['t']) and not ABREVIADA.search(b[i - 1]['t']) and not _en_linea(act['t'], b, i, max(der, _margen(b[i - 1], todos))):
                 nuevo = True                                             # «c) …», «(5) …», «3. …» después de un punto
@@ -2593,7 +2601,8 @@ def leer_pdf(ruta, tmp, idioma='spa', con_ocr=True, limite=None, cons=False, mat
             if not leer and vale(r['bs']) < vale(q['bs']) - (max(8, .04 * len(ws)) if r['red'] else 2):
                 q.update(dud=r['dud'], dis=r['dist'], conf=r['conf'], red=r['red'], lec=r['lecturas'], queda=1)
                 return True
-        q.update(bs=r['bs'], k='c', giro=r['giro'], dud=r['dud'], dis=r['dist'], conf=r['conf'], sin=r['sin'], form=r['form'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
+        q['ancho'], q['alto'] = r['mide']                        # una hoja de costado: la medida es la de la hoja ya girada
+        q.update(bs=r['bs'], k='c', giro=r['giro'], rayas=r['rayas'], dud=r['dud'], dis=r['dist'], conf=r['conf'], sin=r['sin'], form=r['form'], red=r['red'], arr=r['arr'], lec=r['lecturas'], orde=r['orde'],
                  n=sum(len(PALABRA.findall(x['t'])) for b in r['bs'] for x in b))
         return True
     if cons and con_ocr and cola:
@@ -3017,6 +3026,19 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
         raise ValueError('sin páginas')
     # los renglones como se leyeron, para la ficha; con una marca, las palabras que los dos programas vieron distinto
     crudas = [renglones_de(q) for q in pags] if cons else None
+    guardado = None
+    if cons and os.environ.get('CON_FICHAS') and any(q['k'] == 'c' for q in pags):      # lo leído, para poder armar el texto otra vez sin volver a leer
+        guardado = hojas.guardar(pags, inf, idioma=idioma, clase=clase, id=id_)
+    md, datos = redactar(item, pags, inf, idioma, clase, cons, pdf, crudas)
+    if guardado:
+        datos['hojas'] = (guardado, dict(id=id_, pags=len(pags)))
+    datos['seg'] = round(time.time() - t0, 1)
+    return md, datos
+
+
+def redactar(item, pags, inf, idioma='spa', clase='pdf', cons=True, pdf=None, crudas=None):
+    """Con las páginas leídas, el .md y sus datos. Sin «pdf» (armado de nuevo con lo guardado), no hay ficha ni recortes."""
+    id_ = item['id']
     ps, imp, cortes, rep = armar(pags, idioma == 'spa')
     volados = sum(len(re.findall(f'[{notas.CIFRA}]+', q['t'])) for x in ps for q in x)
     textos = [notas.visible('\n\n'.join(formulas.escribir(_md(q), pags[i].get('form') or []) for q in x)) for i, x in enumerate(ps)]
@@ -3049,7 +3071,7 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
                      orde=sum(1 for q in pags if q.get('orde')), mac=int(any(q.get('mac') for q in pags)),
                      lec=dict(collections.Counter(q.get('lec', 0) for q in pags if q['k'] == 'c')), solas=sum(1 for q in pags if q.get('sola')),
                      quedan=sum(1 for q in pags if q.get('queda')))
-    if cons and tercero.hay():                                   # las palabras que nadie confirmó: dónde quedaron y cómo se ven
+    if cons and pdf and tercero.hay():                           # las palabras que nadie confirmó: dónde quedaron y cómo se ven
         try:
             datos['palabras'] = sin_confirmar(ps, pags, id_)
         except Exception as e:                                   # los recortes son una ayuda: el texto sale igual
@@ -3072,13 +3094,13 @@ def convertir(item, tmp, limite=None, con_ocr=True, cons=False):
         elif tipos[i] == 'i':
             partes.append('*(página con imágenes, sin texto)*\n')
     md = re.sub(r'\n{3,}', '\n\n', '\n'.join(partes))
-    if cons and os.environ.get('CON_FICHAS'):                    # la página más difícil, en imagen, para revisarla a ojo
+    if cons and pdf and os.environ.get('CON_FICHAS'):            # la página más difícil, en imagen, para revisarla a ojo
         try:
             from . import fichas
             datos['ficha'] = fichas.de_texto(pdf, pags, crudas, datos, id_)
         except Exception as e:
             datos['sin_ficha'] = type(e).__name__
-    datos.update(seg=round(time.time() - t0, 1), letras=sum(map(len, textos)))
+    datos['letras'] = sum(map(len, textos))
     return md, datos
 
 
@@ -3113,6 +3135,7 @@ class Paquete:
             self.fichas = fichas.Paquete(os.environ.get('TANDA', 'base') + 'f', parte)
         from . import fichas as fi
         self.palabras = fi.Paquete(os.environ.get('TANDA', 'base') + 'w', parte)
+        self.hojas = fi.Paquete(os.environ.get('TANDA', 'base') + 'h', parte, 'json.gz')
         self.vaciar()
 
     def vaciar(self):
@@ -3125,6 +3148,9 @@ class Paquete:
         pal = fila.pop('palabras', None)
         if pal:
             self.palabras.sumar(id_, *pal)
+        ho = fila.pop('hojas', None)
+        if ho:
+            self.hojas.sumar(id_, *ho)
         self.filas.append(fila)
         if md:
             self.md.append((id_, md))
@@ -3136,6 +3162,7 @@ class Paquete:
             if self.fichas:
                 self.fichas.cerrar()
             self.palabras.cerrar()
+            self.hojas.cerrar()
 
     def cerrar(self):
         if not self.filas:
@@ -3204,4 +3231,5 @@ def tanda(lista, parte, limite, trabajos, ejecutor):
     if paq.fichas:
         paq.fichas.cerrar()
     paq.palabras.cerrar()
+    paq.hojas.cerrar()
     print('Resumen:', dict(cuenta), flush=True)

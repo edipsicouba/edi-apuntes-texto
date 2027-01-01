@@ -210,8 +210,8 @@ def uno(item):
 class Paquete:
     """Fichas que van juntas en un .zip a la carpeta privada."""
 
-    def __init__(self, nombre, parte):
-        self.nombre, self.parte, self.n = nombre, parte, 0
+    def __init__(self, nombre, parte, ext='webp'):
+        self.nombre, self.parte, self.n, self.ext = nombre, parte, 0, ext
         self.juntas, self.bytes = [], 0
 
     def sumar(self, id_, b, j):
@@ -229,7 +229,7 @@ class Paquete:
             z = os.path.join(tmp, nombre)
             with zipfile.ZipFile(z, 'w', zipfile.ZIP_STORED) as f:
                 for id_, b, j in self.juntas:
-                    f.writestr(id_ + '.webp', b)
+                    f.writestr(f'{id_}.{self.ext}', b)
                 f.writestr('fichas.json', json.dumps([j for _, _, j in self.juntas], ensure_ascii=False, separators=(',', ':')), zipfile.ZIP_DEFLATED)
             buzon.subir_base(nombre, z, 'application/zip')
         print(f'Paquete {nombre}: {len(self.juntas)} fichas, {self.bytes >> 10} KB', flush=True)

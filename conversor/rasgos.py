@@ -65,9 +65,72 @@ def _tramo(med, ren, piso, k=18.0, cambio=3.2, entra=None, sale=None):
     return out
 
 
-def negritas(rs, b, k, altura, hs=None):
-    """{(renglón, palabra)} en negrita: el trazo de cada palabra contra el de las palabras de alrededor que son de su tamaño. «hs»: el alto
-    de la letra de cada renglón (ver «letra»)."""
+def aclarar(g, k):
+    """Da vuelta las franjas oscuras con letra blanca (el título de un cuadro, un rótulo): los lectores las leen mal o las saltean. Cambia la
+    imagen y devuelve cuántas dio vuelta. k: píxeles por punto."""
+    import cv2
+    e = min(1.0, 2.0 / k)                                        # alcanza con mirar a 144 dpi
+    c = cv2.resize(g, None, fx=e, fy=e, interpolation=cv2.INTER_AREA) if e < 1 else g
+    q = k * e
+    t = (c < 92).astype(np.uint8)
+    lado = max(3, int(2.2 * q))
+    m = cv2.morphologyEx(t, cv2.MORPH_CLOSE, np.ones((lado, 2 * lado), np.uint8))          # la letra blanca queda tapada
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((max(3, int(7 * q)), max(3, int(26 * q))), np.uint8))      # y lo que no es una franja, afuera
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    H, W = c.shape
+    veces = 0
+    for i in range(1, n):
+        x, y, w, h, s = (int(v) for v in st[i])
+        if not 8 * q < h < 46 * q or w < 3 * h or s < .88 * w * h or x < 2 or y < 2 or x + w > W - 2 or y + h > H - 2:
+            continue
+        z = c[y:y + h, x:x + w]
+        u = (z > 150).astype(np.uint8)
+        blanco = float(u.mean())
+        if not .04 < blanco < .42:
+            continue
+        o = c[max(0, y - 2):y + h + 2, x:x + w] < 110
+        m2 = int(.3 * o.shape[0])
+        if max(o[:m2].mean(1)) < .86 or max(o[-m2:].mean(1)) < .86 or max(z[:, :max(2, int(.25 * h))].mean(0) < 110) < 1:      # letras enormes, una trama: arriba y abajo no hay un borde todo oscuro
+            continue
+        _, _, sp, _ = cv2.connectedComponentsWithStats(u, connectivity=8)
+        letras = [p for p in sp[1:] if .22 * h < p[3] < .95 * h and p[2] < 1.6 * h and p[4] > 6]
+        if len(letras) < 4 or sum(p[2] for p in letras) < .12 * w:
+            continue
+        X0, Y0, X1, Y1 = int(x / e), int(y / e), int((x + w) / e), int((y + h) / e)
+        g[Y0:Y1, X0:X1] = 255 - g[Y0:Y1, X0:X1]
+        veces += 1
+    return veces
+
+
+def trazos(rs, b, k, altura):
+    """El grosor del trazo de cada palabra, en logaritmo y contra el tamaño de la letra de la hoja: [[medida o None] de cada renglón]."""
+    alto = [max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs]
+    letras = [len(r['t']) for r in rs]
+    if not sum(letras):
+        return [[None] * len(r['l']) for r in rs]
+    z0, out = float(np.median(np.repeat(alto, letras))), []
+    for r, z in zip(rs, alto):
+        z = z0 if .7 * z0 < z < 1.3 * z0 else z
+        v = []
+        for q in r['l']:
+            n = len(cursiva.nuc(q[2]))
+            y = altura(r['eje'], (q[0] + q[1]) / 2)
+            c = b[max(0, int((y - .75 * z) * k)):int((y + .62 * z) * k) + 1, max(0, int(q[0] * k)):int(q[1] * k) + 1]
+            if c.size and c.mean() > .5:                         # letra blanca sobre una franja oscura
+                c = 1 - c
+            s = grosor(c) / k / z0 if n and c.size else 0
+            if not s or c.mean() > .5:
+                v.append(None)
+            else:
+                w = [ch for ch in unicodedata.normalize('NFD', q[2]) if ch.isalnum()]
+                v.append(float(np.log(s)) - sum(LETRA.get(ch, 0) for ch in w) / max(1, len(w)))
+        out.append(v)
+    return out
+
+
+def negritas(rs, grosores, altura, hs=None):
+    """{(renglón, palabra)} en negrita: el trazo de cada palabra (ver «trazos») contra el de las palabras de alrededor que son de su tamaño.
+    «hs»: el alto de la letra de cada renglón (ver «letra»)."""
     med, lug, ren, zs, xy, g0, ant = [], [], [], [], [], 0, None
     alto = [max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs]
     letras = [len(r['t']) for r in rs]
@@ -85,22 +148,12 @@ def negritas(rs, b, k, altura, hs=None):
         if ant and (ant['b'] != r['b'] or not -.3 * z < r['y0'] - ant['y0'] < 2.8 * z or min(ant['x1'], r['x1']) < max(ant['x0'], r['x0'])):
             g0 += 1
         ant = r
-        for j, q in enumerate(r['l']):
-            n = len(cursiva.nuc(q[2]))
-            y = altura(r['eje'], (q[0] + q[1]) / 2)
-            c = b[max(0, int((y - .75 * z) * k)):int((y + .62 * z) * k) + 1, max(0, int(q[0] * k)):int(q[1] * k) + 1]
-            if c.size and c.mean() > .5:                         # letra blanca sobre una franja oscura
-                c = 1 - c
-            s = grosor(c) / k / z0 if n and c.size else 0
-            if not s or c.mean() > .5:
-                med.append((0.0, 0.0))
-            else:
-                v = [ch for ch in unicodedata.normalize('NFD', q[2]) if ch.isalnum()]
-                med.append((float(np.log(s)) - sum(LETRA.get(ch, 0) for ch in v) / max(1, len(v)), min(2.6, .55 * n ** .7 + .25)))
+        for j, (q, s) in enumerate(zip(r['l'], grosores[i])):
+            med.append((0.0, 0.0) if s is None else (s, min(2.6, .55 * len(cursiva.nuc(q[2])) ** .7 + .25)))
             lug.append((i, j))
             ren.append(g0)
             zs.append(z)
-            xy.append(((q[0] + q[1]) / 2, y))
+            xy.append(((q[0] + q[1]) / 2, altura(r['eje'], (q[0] + q[1]) / 2)))
     m, p, zs, xy = np.array([a for a, _ in med]), np.array([a for _, a in med]), np.array(zs), np.array(xy)
     t = np.log(zs / z0)                                          # el tamaño, contra el del texto
     cuerpo = (p > 0) & (np.abs(t) < .08)
@@ -114,10 +167,27 @@ def negritas(rs, b, k, altura, hs=None):
         a = np.cumsum(w[o])
         return float(v[o][min(len(v) - 1, np.searchsorted(a, q * a[-1]))])
 
+    def dos(c):
+        """¿Las medidas forman dos montones separados, el de la letra común y el de la negrita? Devuelve el centro de cada uno."""
+        v, w = m[c], p[c]
+        a, d = centro(v, w, .12), centro(v, w, .88)
+        for _ in range(12):
+            g = v > (a + d) / 2
+            if not g.any() or g.all():
+                return None
+            a, d = float(np.average(v[~g], weights=w[~g])), float(np.average(v[g], weights=w[g]))
+        g = v > (a + d) / 2
+        s = float(np.sqrt((np.average((v[~g] - a) ** 2, weights=w[~g]) * w[~g].sum() + np.average((v[g] - d) ** 2, weights=w[g]) * w[g].sum()) / w.sum()))
+        return (a, d) if d - a > .125 and d - a > 3.3 * s and min(w[g].sum(), w[~g].sum()) > .14 * w.sum() else None
+
     def comun(c):
         a, f = centro(m[c], p[c], .5), centro(m[c], p[c], .2)
-        return f if a - f > .2 else a                            # más de la mitad en negrita: lo común es lo más fino
+        u = dos(c) if c.sum() > 30 else None
+        if u and a > (u[0] + u[1]) / 2 - .02:
+            return u[0]                                          # más de la mitad en negrita: lo común es lo más fino
+        return f if a - f > .2 else a
     texto = comun(cuerpo)
+    mitad = centro(m[cuerpo], p[cuerpo], .5) - texto > .05       # lo de alrededor de una palabra puede ser todo negrita: no sirve para comparar
     rel, grupos = np.zeros(len(m)), {}
     for a in np.flatnonzero(p > 0):
         q = round(float(t[a]) / .04)
@@ -134,7 +204,7 @@ def negritas(rs, b, k, altura, hs=None):
             g, base, corr = cuerpo, texto, float(t[a]) * (.95 if t[a] > 0 else 0 if rs[lug[a][0]]['l'][lug[a][1]][2].isupper() else .4)
         c = np.flatnonzero(g & (np.abs(xy[:, 1] - xy[a, 1]) < 10 * z0) & (np.abs(xy[:, 0] - xy[a, 0]) < 14 * z0))
         c = c[c != a]
-        rel[a] = m[a] - corr - (min(base + .1, max(base - .25, centro(m[c], p[c], .42))) if len(c) > 7 else base)
+        rel[a] = m[a] - corr - (min(base + (.03 if mitad else .1), max(base - .25, centro(m[c], p[c], .42))) if len(c) > 7 else base)
     entra, sale = [3.2] * len(m), [3.2] * len(m)
     for a, (i, j) in enumerate(lug):                             # un título corrido: empieza con el párrafo, después de una viñeta o una raya, y termina en un punto
         l = rs[i]['l']
@@ -154,6 +224,7 @@ def negritas(rs, b, k, altura, hs=None):
         medio = float((rel[a:e + 1] * p[a:e + 1]).sum() / max(.01, p[a:e + 1].sum()))
         (i, j), (i2, j2) = lug[a], lug[e]
         sigue = a and ren[a - 1] == ren[a] and j == 0 and rs[i]['x0'] < rs[i - 1]['x0'] + .6 * z0 and rs[i - 1]['x1'] > max(r['x1'] for r in rs[max(0, i - 6):i + 7] if min(r['x1'], rs[i]['x1']) > max(r['x0'], rs[i]['x0'])) - 2.5 * z0 and not FIN.search(rs[i - 1]['t'])
+        sigue = sigue or j and j >= len(rs[i]['l']) - 2 and i2 > i and not FIN.search(rs[i]['l'][j - 1][2])      # o con la última palabra de un renglón
         largo = sum(sum(ch.isalpha() for ch in rs[u]['l'][v][2]) for u, v in lug[a:e + 1])
         todo = a == 0 or lug[a][1] == 0 and (e + 1 == len(si) or lug[e + 1][0] != lug[e][0])
         if sigue and medio < .24 or medio < (.13 if largo > 13 else .2 if largo > 4 else .3) or largo < 5 and not todo or not largo:      # empieza justo con un renglón que sigue la oración del de arriba: es la fotocopia, más oscura ahí
@@ -209,7 +280,26 @@ def letra(b, r, k, altura):
     h = (int(abajo.argmin()) + n - int(arriba.argmax()) - a) / k
     v = [ch for ch in r['t'] if ch.isalnum()]
     altas = sum(1 for ch in v if ch.isupper() or ch.isdigit()) / max(1, len(v))
-    return h / 1.42 if altas > .6 else h if altas < .34 else 0.0
+    if altas > .6:
+        return h / 1.42
+    if altas > .34:
+        return 0.0
+    if len(v) < 40:                                              # pocas letras: que lo confirme el alto de cada una
+        import cv2
+        hs = []
+        for q in r['l']:
+            y = altura(r['eje'], (q[0] + q[1]) / 2)
+            t = (b[max(0, int((y - 1.1 * z) * k)):int((y + .8 * z) * k), max(0, int(q[0] * k)):int(q[1] * k) + 1] > .45).astype(np.uint8)
+            if t.size:
+                _, _, st, _ = cv2.connectedComponentsWithStats(t, connectivity=8)
+                hs += [s[3] / k for s in st[1:] if s[3] > .3 * h * k and s[4] > .05 * (h * k) ** 2]
+        largas = sum(1 for ch in v if ch.isupper() or ch.isdigit() or ch in 'bdfhklijtpqgyñáéíóúü') / len(v)
+        if len(hs) < .4 * len(v):
+            return 0.0
+        u = sorted(hs)[int(len(hs) * max(0.0, 1 - largas) / 2)]
+        if abs(np.log(u / h)) > .14:
+            return 0.0
+    return h
 
 
 def _rayas(b, k, z):
@@ -240,6 +330,29 @@ def _rayas(b, k, z):
         med = float(np.median(g))
         out.append((x / k, (x + w) / k, (y + a[1]) / k - a[0] * x / k, float(a[0]), torc / k, med / k, float(np.median(np.abs(g - med)) / max(.5, med))))
     return out
+
+
+def dibujo(g, k, rs):
+    """Las rayas de la hoja, para armar después los cuadros: {'h': [[x0, x1, y en x0, y en x1, grosor]], 'v': [[x arriba, x abajo, y0, y1, grosor]]}, en puntos."""
+    import cv2
+    z = float(np.median([max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs])) if rs else 8.0
+    b = tinta(g)
+    H = [[x0, x1, a + c * x0, a + c * x1, gr] for x0, x1, a, c, torc, gr, desp in _rayas(b, k, z) if x1 - x0 > 1.8 * z and torc < .12 * z]
+    t = (b > .42).astype(np.uint8)
+    m = cv2.morphologyEx(t, cv2.MORPH_OPEN, np.ones((max(18, int(2.1 * z * k)), 1), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((max(5, int(.5 * z * k)), 3), np.uint8))
+    n, lab, st, _ = cv2.connectedComponentsWithStats(m, connectivity=8)
+    V = []
+    for i in range(1, n):
+        x, y, w, h, s = (int(v) for v in st[i])
+        if h < 2 * z * k or w > max(.4 * z * k, .03 * h + .25 * z * k):
+            continue
+        c = lab[y:y + h, x:x + w] == i
+        filas = np.flatnonzero(c.any(1))
+        xs = (c * np.arange(w)[None, :]).sum(1)[filas] / c.sum(1)[filas]
+        a = np.polyfit(filas, xs, 1) if len(filas) > 8 else (0.0, float(xs.mean()))
+        V.append([(x + a[1]) / k, (x + a[1] + a[0] * h) / k, y / k, (y + h) / k, s / max(1, len(filas)) / k])
+    return {'h': sorted(H, key=lambda v: v[2])[:600], 'v': sorted(V, key=lambda v: v[0])[:600]}
 
 
 def sin_rayas(b, k, z):
@@ -390,7 +503,10 @@ def en_hoja(rs, hoja, altura):
     hs = [letra(limpia, r, k, altura) for r in rs]
     import cv2
     lisa = np.clip((cv2.GaussianBlur(limpia, (0, 0), .03 * z * k) - .1) / .9, 0, 1)       # un escaneo en blanco y negro con motitas: el trazo queda picado y parece fino
-    N = negritas(rs, limpia, k, altura, hs) | negritas(rs, lisa, k, altura, hs)
+    G = [trazos(rs, limpia, k, altura), trazos(rs, lisa, k, altura)]
+    N = negritas(rs, G[0], altura, hs) | negritas(rs, G[1], altura, hs)
+    for r, a, c in zip(rs, *G):                                  # las medidas quedan guardadas, por si hay que decidir de nuevo
+        r['mg'] = [[None if x is None else round(100 * x) for x in v] for v in (a, c)]
     S = subrayadas(rs, b, k, altura)
     V = vinetas(rs, b, k, altura)
     zs = [max(3.0, r.get('tam') or (r['y1'] - r['y0'])) for r in rs]

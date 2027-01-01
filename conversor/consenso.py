@@ -639,12 +639,13 @@ def votar(lecturas, P, pesos=None, X=None, red=None, firmes=2):
                 n += len(q)
             ds += d
         buenas = sum(1 for x in sal if len(nucleo(x)) > 2 and V.existe(nucleo(x)) == 1)
-        cf = [c for cs in prob for t, c, _ in cs if t]
+        cf = [c for cs in prob for (t, c, _), k in zip(cs, vieron) if t and firme[k]]      # las lecturas de ayuda, a otro tamaño, suelen venir con confianza cero
         # «xionistas.», el final de «cone-»: un renglón de un solo pedazo, que no está en el diccionario; o lo que dos lecturas vieron igual
         igual = lambda x: len(nucleo(x[2])) > 2 and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2
         sirve = lug and (corte and V.conocida(corte + nucleo(lug[0][2])) or sum(map(igual, lug)) > .6 * len(lug))
         if buenas < 2 and (not cf or sum(cf) / len(cf) < 72) and not sirve:
-            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3] if buenas else []
+            iguales = lambda x: nucleo(x[2]) and sum(nucleo(u).lower() == nucleo(x[2]).lower() for u, _, _ in x[4]['cs']) >= 2      # «EN CONTEXTO», «J. Vallejo»
+            lug = [x for x in lug if V.existe(nucleo(x[2])) == 1 and len(nucleo(x[2])) > 3 or iguales(x)] if buenas else []
             sal, ds = [x[2] for x in lug], 0
         if r['b'][1:2] == (9,):                                  # en el margen: lo que no se entiende es una anotación a mano
             q = [nucleo(x) for x in sal if len(nucleo(x)) > 1]

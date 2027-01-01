@@ -184,7 +184,10 @@ def en_hoja(rs, tess, hoja, altura):
             lug.append((i, j))
     if len(cajas) < 8:
         return
-    si = decidir(medir(g, cajas), ren, textos=[c[4] for c in cajas])
+    med = medir(g, cajas)
+    for (i, j), (m, peso) in zip(lug, med):                      # la medida queda guardada, por si hay que decidir de nuevo
+        rs[i].setdefault('mi', [None] * len(rs[i]['l']))[j] = round(100 * m) if peso else None
+    si = decidir(med, ren, textos=[c[4] for c in cajas])
     if sum(si) > .75 * len(si) and len(si) > 60:                 # toda la hoja inclinada: es la letra del libro, o una foto torcida
         si = [False] * len(si)
     n = len(si)

@@ -27,19 +27,24 @@ on:
         description: 'Solo para md: nombre de los paquetes'
         default: 'base'
       partes:
-        description: 'Solo para consenso: qué partes hacer, como lista ([40,41,42]); vacío = todas'
+        description: 'Solo para consenso: qué partes hacer, como lista ([40,41,42]); vacío = todas; [0] = una sola máquina con todo'
         default: ''
+      maquina:
+        description: 'En qué máquinas'
+        type: choice
+        options: [ubuntu-24.04, ubuntu-24.04-arm]
+        default: ubuntu-24.04
 
 permissions:
   contents: write                # solo para el latido mensual (GitHub apaga lo programado sin actividad)
 
 concurrency:
-  group: convertir${{ inputs.modo == 'fichas' && '-fichas' || '' }}      # las fichas no cambian nada: pueden ir a la vez que lo demás
+  group: convertir${{ inputs.modo == 'fichas' && '-fichas' || startsWith(inputs.tanda, 'prueba') && format('-{0}', inputs.tanda) || '' }}      # las fichas no cambian nada: pueden ir a la vez que lo demás
   cancel-in-progress: false
 
 jobs:
   convertir:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.maquina || 'ubuntu-24.04' }}
     timeout-minutes: 345
     strategy:
       fail-fast: false
@@ -119,7 +124,7 @@ jobs:
           EDI_URL: ${{ secrets.EDI_URL }}
           EDI_CLAVE: ${{ secrets.EDI_CLAVE }}
           PARTE: ${{ matrix.parte }}
-          PARTES: ${{ (github.event_name == 'workflow_dispatch' && inputs.grande) && (inputs.modo == 'consenso' && '200' || '20') || '4' }}
+          PARTES: ${{ inputs.partes == '[0]' && '1' || (github.event_name == 'workflow_dispatch' && inputs.grande) && (inputs.modo == 'consenso' && '200' || '20') || '4' }}
           MINUTOS: '290'
           LIMITE: ${{ inputs.limite || '0' }}
           MODO: ${{ inputs.modo || 'escaneo' }}
@@ -130,6 +135,7 @@ jobs:
           CON_FICHAS: ${{ inputs.modo == 'consenso' && '1' || '' }}
           HILOS_ESCANEO: '2'
           OMP_THREAD_LIMIT: '1'
+          MALLOC_ARENA_MAX: '2'
         run: python -m conversor.principal
 
   latido:

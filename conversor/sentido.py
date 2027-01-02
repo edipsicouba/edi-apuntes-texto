@@ -132,7 +132,7 @@ def _calle(rs, x0, x1, alto_linea):
     ancho = x1 - x0
     if len(rs) < 6 or ancho < 12 * alto_linea:
         return None
-    mejor = None
+    mejor, buenas = None, []
     paso = max(1.0, ancho / 160)
     x = x0 + .18 * ancho
     while x <= x1 - .18 * ancho:
@@ -149,10 +149,23 @@ def _calle(rs, x0, x1, alto_linea):
             an = lambda v: sorted(r['x1'] - r['x0'] for r in v)[min(len(v) - 1, int(.72 * len(v)))]      # de un lado puede haber un gráfico, con sus números, arriba del texto
             if comun > .4 * min(a1 - a0, b1 - b0) and pl(izq) >= 2.5 and pl(der) >= 2.5 and an(izq) > .16 * ancho and an(der) > .16 * ancho:
                 p = (len(cruzan), -min(len(izq), len(der)), abs(x - (x0 + x1) / 2))
+                buenas.append((x, p[:2]))
                 if mejor is None or p < mejor[0]:
                     mejor = (p, x, g)
         x += paso
-    return mejor and (mejor[1], mejor[2])
+    if not mejor:
+        return None
+    a = b = mejor[1]                                             # en el medio del blanco, no pegada a una de las columnas
+    iguales = [x for x, p in buenas if p == mejor[0][:2]]
+    for x in sorted(x for x in iguales if x > b):
+        if x - b > 1.5 * paso:
+            break
+        b = x
+    for x in sorted((x for x in iguales if x < a), reverse=True):
+        if a - x > 1.5 * paso:
+            break
+        a = x
+    return (a + b) / 2, mejor[2]
 
 
 def por_renglon(rs):
@@ -212,6 +225,9 @@ def _franja(rs, ancho, al):
     return mejor[1:]
 
 
+BAJADAS = [0]                                                    # cuántas veces empezó una figura debajo de dos columnas
+
+
 def ordenar(rs, prof=0):
     """Renglones sueltos → grupos en orden de lectura. Donde hay columnas, primero la izquierda entera y después la derecha;
     los títulos y notas que cruzan toda la hoja cortan la página en franjas."""
@@ -229,6 +245,14 @@ def ordenar(rs, prof=0):
         return [rs]
     x, g = c
     out, izq, der = [], [], []
+    if prof == 0 and len(rs) >= 12:                              # el encabezado de la hoja, arriba de la segunda columna: va primero, no entre las dos
+        v = sorted(rs, key=lambda q: q['y0'])
+        k = next((k for k in (1, 2) if v[k]['y0'] - max(q['y1'] for q in v[:k]) > 1.1 * al), None)
+        if k and all(q['x0'] >= x - g and len(q['t']) < 90 for q in v[:k]) and sum(q['x1'] <= x + g for q in v[k:k + 8]) >= 2 and sum(q['x0'] >= x - g for q in v[k:k + 8]) >= 2:
+            BAJADAS[0] += 1
+            fuera = {id(q) for q in v[:k]}
+            cab = sorted(v[:k], key=lambda q: q['x0']) if k == 2 and abs(v[0]['y0'] - v[1]['y0']) < .6 * al else v[:k]
+            return [cab] + ordenar([q for q in rs if id(q) not in fuera], prof)
 
     def soltar():
         med = lambda v, f: sorted(map(f, v))[len(v) // 2]
@@ -239,9 +263,67 @@ def ordenar(rs, prof=0):
                 out.extend(ordenar(list(lado), prof + 1))
         izq.clear()
         der.clear()
+
+    def de_abajo(r):
+        """Debajo de las dos columnas empieza una figura, y su título o su primer rótulo no cruzan la calle: son de la franja que viene, no el final de una columna."""
+        if len(izq) < 4 or len(der) < 4:
+            return []
+        cola = []                                                # de cada columna, los renglones del final que tienen un blanco grande arriba
+        for lado in (izq, der):
+            v = sorted(lado, key=lambda q: q['y0'])
+            k = next((k for k in range(max(3, len(v) - 4), len(v)) if v[k]['y0'] - max(q['y1'] for q in v[:k]) > 1.25 * al), None)
+            cola.append(v[k:] if k is not None else [])
+        while cola[0] or cola[1]:                                # y que están más abajo que todo lo demás
+            fuera = {id(q) for v in cola for q in v}
+            fin = max(q['y1'] for q in izq + der if id(q) not in fuera)
+            malos = [v for v in cola if v and v[0]['y0'] < fin - .6 * al]
+            if not malos:
+                break
+            for v in malos:
+                v.clear()
+        v = sorted(cola[0] + cola[1], key=lambda q: q['y0'])
+        if not v or r['y0'] - max(q['y1'] for q in v) > 2.5 * al:
+            return []
+        return v
+
+    def figura(y):
+        """Lo que hay desde esa altura hasta donde vuelven las dos columnas: se lee renglón por renglón, de izquierda a derecha."""
+        v = sorted((q for q in rs if q['y0'] >= y - .1 * al), key=lambda q: q['y0'])
+        cruza = lambda q: q['x0'] < x - g and q['x1'] > x + g
+        for k in range(1, len(v)):
+            if v[k]['y0'] - max(q['y1'] for q in v[:k]) > 1.5 * al and not any(cruza(q) for q in v[k:k + 8]) and sum(q['x1'] <= x + g for q in v[k:k + 12]) >= 4 and sum(q['x0'] >= x - g for q in v[k:k + 12]) >= 4:
+                v = v[:k]
+                break
+        if sum(cruza(q) for q in v) < 2 or len(v) > 40:
+            return []
+        out_, usado = [], set()
+        for q in v:                                              # los que están a la misma altura, de izquierda a derecha
+            if id(q) in usado:
+                continue
+            m = (q['y0'] + q['y1']) / 2
+            f = sorted((z for z in v if id(z) not in usado and abs((z['y0'] + z['y1']) / 2 - m) < .5 * al), key=lambda z: z['x0'])
+            usado |= {id(z) for z in f}
+            out_ += f
+        return out_
+    hechos = set()
     for r in rs:
+        if id(r) in hechos:
+            continue
         if r['x0'] < x - g and r['x1'] > x + g:                  # cruza: cierra la franja, salvo que caiga suelto adentro
+            resto = de_abajo(r)
+            if resto:
+                BAJADAS[0] += 1
+                fuera = {id(q) for q in resto}
+                izq[:], der[:] = [q for q in izq if id(q) not in fuera], [q for q in der if id(q) not in fuera]
+                toda = figura(min(q['y0'] for q in resto))
+                if toda:
+                    soltar()
+                    out.append(toda)
+                    hechos |= {id(q) for q in toda}
+                    continue
             soltar()
+            if resto:
+                out.append(resto)
             if out and out[-1][-1].get('cruza') and r['y0'] - out[-1][-1]['y1'] < 1.2 * al:
                 out[-1].append(dict(r, cruza=1))
             else:
@@ -252,6 +334,169 @@ def ordenar(rs, prof=0):
             der.append(r)
     soltar()
     return out
+
+
+def _corte_de_calle(r, b, al, conocida=None):
+    """Dónde partir un renglón que cruza la calle, si lo que sigue empieza en «b»: (puntos, palabra, lugar adentro de la palabra o None).
+    Los puntos dicen cuánto se parece a dos pedazos sueltos: empieza justo en la columna, el blanco es más grande que los demás, corta una palabra."""
+    l = r['l']
+    bl = sorted(y[0] - x[1] for x, y in zip(l, l[1:])) or [0]
+    normal = max(.12 * al, bl[len(bl) // 2])
+    limpia = lambda w: w[2].strip('.,;:()«»“”"¿?¡!*').lower()
+    letra = lambda w: any(ch.isalnum() for ch in w[2])
+    mejor = None
+    for j in range(1, len(l)):
+        d = abs(l[j][0] - b)
+        if d > .8 * al or not letra(l[j]) and j + 1 < len(l) and abs(l[j + 1][0] - b) < .8 * al:
+            continue
+        k = j - 1
+        while k > 0 and not letra(l[k]) and len(l[k][2]) == 1:   # una manchita suelta en la calle
+            k -= 1
+        g = l[j][0] - l[k][1]
+        p = 1.8 if d < .4 * al else .5
+        p += 2.0 if g > 1.9 * normal else .8 if g > 1.35 * normal else -.4 if g < .8 * normal else 0
+        a, z = l[k][2], limpia(l[j])
+        if re.search(r'[a-záéíóúñü]-$', a):
+            p += 3
+        elif re.search(r'[.:;?!]$', a) and l[j][2][:1].islower():
+            p += .7
+        else:
+            s = sigue(limpia(l[k]), z)
+            p += -1.2 if s > 1.5 else .6 if s < -1 else 0
+        if conocida and len(z) > 2 and z.isalpha() and l[j][2][:1].islower() and not conocida(z):
+            p += 1.5                                             # «fascículo | canismos»: es la segunda mitad de una palabra
+        if mejor is None or p > mejor[0]:
+            mejor = (p, j, None)
+    for j, w in enumerate(l):                                    # «variacio-El»: las dos columnas pegadas en una sola palabra
+        m = re.match(r'([^\W\d_]{2,}-)([^\W\d_]\w*.*)$', w[2])
+        if m and w[0] + .6 * al < b < w[1] - .3 * al:
+            x = w[0] + (w[1] - w[0]) * len(m[1]) / len(w[2])
+            p = 3.2 - (0 if abs(x - b) < .8 * al else 2)
+            if mejor is None or p > mejor[0]:
+                mejor = (p, j, len(m[1]))
+    return mejor
+
+
+def partir_en_calles(rs, conocida=None):
+    """Renglones que cruzan de una columna a la otra por una calle angosta («incluyen patolo- | tancia que los pacientes»): se parten donde, en varios renglones
+    seguidos, hay un blanco en el mismo lugar y lo que sigue empieza a la misma altura de la hoja. Devuelve (renglones, cuántos se partieron)."""
+    rs = [r for r in rs if r.get('l')]
+    if len(rs) < 8:
+        return rs, 0
+    med = lambda v: sorted(v)[len(v) // 2]
+    al = med([min(r['y1'] - r['y0'], 1.35 * (r.get('tam') or 99)) for r in rs]) or 10
+    izq, der = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
+
+    def altura(r, x):
+        """A qué altura pasa el renglón por ese lugar (las hojas vienen torcidas)."""
+        e = r.get('eje') or ()
+        if len(e) < 2 or e[-1][0] - e[0][0] < 1:
+            return (r['y0'] + r['y1']) / 2
+        x = min(max(x, e[0][0]), e[-1][0])
+        k = next((k for k in range(1, len(e)) if e[k][0] >= x), len(e) - 1)
+        (a, c), (b, d) = e[k - 1], e[k]
+        return c + (d - c) * (x - a) / (b - a) if b - a > .01 else d
+    orden = sorted(rs, key=lambda r: (r['y0'] + r['y1']) / 2)
+    blancos = [[(a[1], b[0]) for a, b in zip(r['l'], r['l'][1:]) if b[0] - a[1] > .6 * al and izq + .15 * (der - izq) < b[0] < izq + .9 * (der - izq)] for r in orden]
+    usados, partir = set(), {}
+    while True:
+        mejor = None
+        for x in sorted({round(g1) for k, v in enumerate(blancos) if k not in usados for _, g1 in v}):
+            run = []                                             # [índice, blanco o None]
+            for k, r in enumerate(orden + [None]):
+                e = None
+                if r is not None and k not in usados:
+                    g = next(((a, b) for a, b in blancos[k] if abs(b - x) < .9 * al), None)
+                    if g:
+                        e = (k, g)
+                    elif r['x1'] < x - .3 * al or r['x0'] > x - .9 * al:
+                        e = (k, None)
+                if e:
+                    run.append(e)
+                    continue
+                n = sum(g is not None for _, g in run)
+                if n >= 4 and n + sum(g is None and orden[k]['x0'] > x - .9 * al for k, g in run) >= .3 * len(run):
+                    # del lado derecho tienen que empezar todos en el mismo lugar, y del izquierdo no pasarse
+                    ini = sorted([g[1] for _, g in run if g] + [orden[k]['x0'] for k, g in run if g is None and orden[k]['x0'] > x - .9 * al])
+                    fin = [g[0] for _, g in run if g]
+                    m = ini[len(ini) // 2]
+                    parejos = sum(abs(v - m) < .55 * al for v in ini) / len(ini)
+                    texto = sum(len(w[2]) for k, g in run if g for w in orden[k]['l'])
+                    if parejos >= .7 and max(fin) < m and texto > 40 * n and (mejor is None or n > mejor[0]):
+                        mejor = (n, x, list(run))
+                run = []
+        if not mejor:
+            break
+        run = mejor[2]
+        for k, g in run:
+            usados.add(k)
+            if g:
+                partir[id(orden[k])] = (next(j for j, w in enumerate(orden[k]['l']) if abs(w[0] - g[1]) < .01), None)
+        # la calle sigue para arriba y para abajo, aunque el blanco sea más chico: por dónde pasa (derecha o torcida) lo dicen los que ya se partieron
+        pts = [(altura(orden[k], g[1]), g[1]) for k, g in run if g] + [(altura(orden[k], orden[k]['x0']), orden[k]['x0']) for k, g in run if g is None and abs(orden[k]['x0'] - mejor[1]) < .9 * al]
+        ym, xm = sum(y for y, _ in pts) / len(pts), med([x for _, x in pts])
+        pend = [(x2 - x1) / (y2 - y1) for n1, (y1, x1) in enumerate(pts) for y2, x2 in pts[n1 + 1:] if abs(y2 - y1) > 4 * al]
+        m = max(-.06, min(.06, med(pend))) if len(pend) >= 3 else 0
+        calle = lambda y: xm + m * (y - ym)
+        for paso, k in ((-1, run[0][0]), (1, run[-1][0])):
+            suma, tope, fijos, dudosos = 0.0, 0.0, [], []
+            while True:
+                k += paso
+                if not 0 <= k < len(orden) or k in usados:
+                    break
+                r = orden[k]
+                b = calle(altura(r, xm))
+                if r['x1'] < b - .3 * al or r['x0'] > b - .9 * al:
+                    if len([1 for q in dudosos if q[1] is None]) > 8:
+                        break
+                    dudosos.append((k, None))
+                    continue
+                v = _corte_de_calle(r, b, al, conocida)
+                if not v:
+                    break
+                suma += v[0] - 1.2
+                dudosos.append((k, v[1:]))
+                if suma < tope - 2:
+                    break
+                if suma > tope + .3:
+                    tope = suma
+                    fijos += dudosos
+                    dudosos = []
+            if tope >= 1.5:
+                for k, v in fijos:
+                    usados.add(k)
+                    if v:
+                        partir[id(orden[k])] = v
+    if not partir:
+        return rs, 0
+    out = []
+    for r in rs:
+        if id(r) not in partir:
+            out.append(r)
+            continue
+        j, h = partir[id(r)]
+        l, mg = list(r['l']), [list(v) for v in r['mg']] if r.get('mg') and len(r['mg'][0]) == len(r['l']) else None
+        if h:                                                    # se parte la palabra que quedó pegada
+            w = l[j]
+            x = w[0] + (w[1] - w[0]) * h / len(w[2])
+            l[j:j + 1] = [(w[0], x - .5, w[2][:h], *w[3:]), (x + .5, w[1], w[2][h:], *w[3:])]
+            if mg:
+                for v in mg:
+                    v.insert(j, v[j])
+            j += 1
+        alto = min(r['y1'] - r['y0'], 1.35 * (r.get('tam') or 99))
+        for izquierda, t in ((True, l[:j]), (False, l[j:])):
+            q = dict(r, l=list(t), t=' '.join(w[2] for w in t), x0=t[0][0], x1=t[-1][1])
+            if len(r.get('eje') or ()) > 1:
+                cy = altura(r, (q['x0'] + q['x1']) / 2)
+                q['y0'], q['y1'] = cy - alto / 2, cy + alto / 2
+            if mg:
+                q['mg'] = [v[:j] if izquierda else v[j:] for v in mg]
+            con = [int(w[4]) for w in t if len(w) > 4 and any(ch.isalnum() for ch in w[2])]
+            m = sum(1 for v in con if v & 2)
+            q['n'], q['su'] = bool(con) and all(v & 4 for v in con), 0 if not m else 2 if m >= len(con) - (len(con) > 6) else 1
+            out.append(q)
+    return out, len(partir)
 
 
 def mezcladas(rs):
@@ -285,9 +530,14 @@ def en_bloques(grupo):
             if sol > .6 * al and r['x0'] >= a['x1'] - 2:            # el mismo renglón partido por un espacio
                 a['t'] += ' ' + r['t']
                 a['x1'], a['y0'], a['y1'] = max(a['x1'], r['x1']), min(a['y0'], r['y0']), max(a['y1'], r['y1'])
-                for k in ('l', 'it', 'mat'):
+                for k in ('l', 'it', 'mat', 'mi'):
                     if k in a and k in r:
                         a[k] = a[k] + r[k]
+                if a.get('mg') and r.get('mg'):
+                    a['mg'] = [list(u) + list(v) for u, v in zip(a['mg'], r['mg'])]
+                for k in ('mi', 'mg'):
+                    if k in a and k not in r:
+                        del a[k]
                 continue
             if r['y0'] - a['y1'] < .75 * al and r['y0'] >= a['y0'] - .3 * al:
                 out[-1].append(dict(r))
@@ -315,3 +565,36 @@ def tildes(t):
     n = len(re.findall(r'[a-z][ÌÛÒ˙]|[a-z]·[a-z]|[ÌÛÒ][a-z]', t))
     b = len(re.findall(r'[a-z][áéíóúñ]|[áéíóúñ][a-z]', t))
     return n, n >= 5 and n > b
+
+
+def dos_paginas(rs, ancho, alto):
+    """Una hoja apaisada con dos páginas de un libro: la x del lomo, o None. Una de las dos tiene que ser texto corrido de lado a lado; la otra puede ser una figura,
+    con pedazos sueltos que si no se meten entre los renglones de la primera."""
+    if ancho < 1.15 * alto or len(rs) < 14:
+        return None
+    al = sorted(r['y1'] - r['y0'] for r in rs)[len(rs) // 2]
+    mejor = None
+    for x in range(int(.36 * ancho), int(.64 * ancho), 2):
+        cruzan = sum(r['x0'] < x < r['x1'] for r in rs)
+        if cruzan > 1:
+            continue
+        a = max((r['x1'] for r in rs if r['x1'] <= x), default=0)
+        b = min((r['x0'] for r in rs if r['x0'] >= x), default=ancho)
+        if b - a > 1.5 * al and (mejor is None or (cruzan, a - b) < mejor[0]):
+            mejor = ((cruzan, a - b), (a + b) / 2)
+    if not mejor:
+        return None
+    x = mejor[1]
+    lados = [[r for r in rs if r['x1'] <= x], [r for r in rs if r['x0'] >= x]]
+
+    def corrido(v):                                              # ¿renglones llenos, parejos de los dos lados?
+        if len(v) < 10:
+            return False
+        W = sorted(r['x1'] - r['x0'] for r in v)[int(.8 * len(v))]
+        ll = [r for r in v if r['x1'] - r['x0'] > .9 * W]
+        if W < .25 * ancho or len(ll) < .5 * len(v):
+            return False
+        x0, x1 = sorted(r['x0'] for r in ll)[len(ll) // 2], sorted(r['x1'] for r in ll)[len(ll) // 2]
+        return sum(abs(r['x0'] - x0) < 2.5 * al and abs(r['x1'] - x1) < 1.5 * al for r in ll) >= .8 * len(ll)
+    c = [corrido(v) for v in lados]
+    return x if any(c) and all(len(v) >= 2 for v in lados) else None

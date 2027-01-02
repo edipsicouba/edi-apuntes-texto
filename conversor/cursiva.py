@@ -202,6 +202,103 @@ def en_hoja(rs, tess, hoja, altura):
         rs[i]['l'][j] = (q[0], q[1], q[2], q[3] if len(q) > 3 else False, int(c) | (int(q[4]) & 2 if len(q) > 4 else 0), *q[5:])
 
 
+def _mediana(v):
+    v = sorted(v)
+    return v[len(v) // 2] if v else None
+
+
+def _poner_bit(r, j, si=True):
+    w = r['l'][j]
+    b = int(w[4]) if len(w) > 4 else 0
+    r['l'][j] = tuple(w[:3]) + (w[3] if len(w) > 3 else False, b | 1 if si else b & ~1) + tuple(w[5:])
+
+
+def por_texto(pags, es=None):
+    """Con todo el texto a la vista se sabe cuánto se inclina su letra derecha y cuánto su cursiva. Con eso: la hoja, el epígrafe o el renglón
+    entero en cursiva, que mirando una hoja sola parece «la letra del libro», y la palabra suelta que se despega («en *Logos*», «la acción *enlacen*»).
+    es: ¿es una palabra castellana? Devuelve cuántas palabras cambió."""
+    rs = []
+    for p, q in enumerate(pags):
+        if q.get('k') == 'c':
+            for b in q['bs']:
+                for r in b:
+                    if r.get('l') and r.get('mi') and len(r['mi']) == len(r['l']):
+                        v = []
+                        for w, m in zip(r['l'], r['mi']):
+                            n = nuc(w[2])
+                            baja = bool(re.search(r'[a-zà-ÿ]{2}', w[2]))
+                            v.append((m if m is not None and len(n) >= 4 and baja else None, bool(len(w) > 4 and int(w[4]) & 1), n))
+                        rs.append((p, r, v))
+    rom = [m for _, _, v in rs for m, it, _ in v if m is not None and not it]
+    ita = [m for _, _, v in rs for m, it, _ in v if m is not None and it]
+    if len(rom) < 300:
+        return 0
+    r0 = _mediana(rom)
+    s = max(5.0, 1.48 * _mediana([abs(m - r0) for m in rom]))
+    i0 = _mediana(ita) if len(ita) >= 12 else None
+    if i0 is None or i0 < r0 + 25:
+        i0 = r0 + max(45, 5.5 * s)                               # casi no hay cursiva: solo lo que no deja dudas
+        firme = 1.0
+    else:
+        firme = .75
+    if s > .3 * (i0 - r0):                                       # las medidas bailan demasiado: una fotocopia mala
+        return 0
+    f = lambda m: (m - r0) / (i0 - r0)
+    n = 0
+    torcida = {}                                                 # hojas combadas, con muchas palabras a medio camino
+    for p, _, v in rs:
+        a = torcida.setdefault(p, [0, 0])
+        a[0] += sum(m is not None for m, _, _ in v)
+        a[1] += sum(m is not None and not it and .3 < f(m) < .62 and m - r0 > 2.5 * s for m, it, _ in v)
+    enteros = set()
+    for k, (p, r, v) in enumerate(rs):
+        g = [f(m) for m, _, _ in v if m is not None]
+        if sum(it for m, it, _ in v if m is not None) > .4 * len(g):
+            continue                                             # ya la tiene marcada: lo que falta son los nombres y los números de al lado, que no son
+        if len(g) >= 3 and .62 <= _mediana(g) < 1.8 and sum(x > .5 for x in g) >= .75 * len(g) or len(g) == 2 and min(g) >= .8 and max(g) < 1.8:
+            enteros.add(k)
+    for k, (p, r, v) in enumerate(rs):
+        if k not in enteros and {k - 1, k + 1} <= enteros and all(f(m) > .45 for m, _, _ in v if m is not None) and not any(it for _, it, _ in v):
+            enteros.add(k)                                       # un renglón corto entre dos en cursiva
+    for k in sorted(enteros):
+        p, r, v = rs[k]
+        if all(it for _, it, x in v if x):
+            continue
+        der = [j for j, (m, _, x) in enumerate(v) if m is not None and len(x) >= 5 and f(m) < .25]      # «*La interpretación de los sueños*, Buenos Aires»: lo que está derecho queda derecho
+        fin = len(v)
+        if der and len(v) - der[0] <= 4 and all(j in der or v[j][0] is None for j in range(der[0], len(v))):
+            fin = der[0]
+        elif der:
+            continue
+        for j in range(fin):
+            if not v[j][1] and v[j][2]:
+                _poner_bit(r, j)
+                n += 1
+    for k, (p, r, v) in enumerate(rs):
+        if k in enteros or torcida[p][0] >= 40 and torcida[p][1] > .04 * torcida[p][0] + 2:
+            continue
+        for j, (m, it, x) in enumerate(v):
+            if it or not x:
+                continue
+            w = r['l'][j][2]
+            junto = j and v[j - 1][1] or j + 1 < len(v) and v[j + 1][1]
+            if m is None:                                        # «*Curso 1975-1976*»: un número, con la palabra de al lado en cursiva
+                a = r['mi'][j]
+                if a is not None and junto and re.search(r'\d{3}', x) and not re.search(r'[a-z]', x) and j and v[j - 1][1] and not re.search(r'[,;:.)]$', r['l'][j - 1][2]) and f(a) >= .9:
+                    _poner_bit(r, j)
+                    n += 1
+                continue
+            cerca = [f(u) for u, z, _ in v[max(0, j - 2):j] + v[j + 1:j + 3] if u is not None and not z]
+            if not cerca and not junto or any(u > .5 for u in cerca):
+                continue
+            z = (m - r0) / s
+            aparte = bool(re.match(r'^[«“"(\[{‘]', w) and re.search(r'[»”")\]}’][.,;:]*$', w)) or junto or bool(es) and len(x) >= 5 and not w[:1].isupper() and not es(re.sub(r'^\W+|\W+$', '', w).lower())
+            if f(m) >= firme + (.1 if x[:1] in 'fj' else 0) and z >= 4 or aparte and firme < 1 and f(m) >= .6 and z >= 3.5:
+                _poner_bit(r, j)
+                n += 1
+    return n
+
+
 def de_renglon(r):
     """[(palabra, letra, (número de palabra en duda,) o ())] de un renglón."""
     if r.get('l'):
@@ -255,6 +352,187 @@ def completar(it, ficha=False):
     return v
 
 
+def llaves(ps, es):
+    """La palabra del original entre llaves, «{*Regression*}», que va siempre en cursiva: si en el texto casi todas lo están, las otras también.
+    es: ¿es una palabra castellana?"""
+    g = []
+    for x in ps:
+        it = x.get('it') or []
+        for i, q in enumerate(it):
+            if '{' in q[0]:
+                j = next((j for j in range(i, min(len(it), i + 4)) if '}' in it[j][0]), None)
+                if j is not None:
+                    ws = [nuc(it[k][0]) for k in range(i, j + 1)]
+                    if all(ws) and not any(es(re.sub(r'[^\w]', '', it[k][0]).lower()) for k in range(i, j + 1)):
+                        g.append((x, i, j, sum(int(it[k][1]) & 1 for k in range(i, j + 1)) * 2 > j - i + 1))
+    if len(g) < 4 or sum(s for *_, s in g) < .5 * len(g):
+        return 0
+    for x, i, j, _ in g:
+        x['it'] = list(x['it'])
+        for k in range(i, j + 1):
+            x['it'][k] = (x['it'][k][0], int(x['it'][k][1]) | 1) + tuple(x['it'][k][2:])
+    return sum(not s for *_, s in g)
+
+
+SIGLAS = re.compile(r'^[\[(«]?(GW|GS|SA|SE|AE|EA|BN|SR|RP|SKSN|CP)[,.]?$')
+SISTEMAS = re.compile(r'^[\[(«]?(?:Icc|Prcc|Cc|P-Cc|Mn|P|Hz)[)\]».,;:]*$')
+ANIO_LETRA = re.compile(r'^[(\[]?1[89]\d\d[a-z][)\],.;:]*$')
+
+
+def amorrortu(ps):
+    """La edición de Amorrortu de las obras de Freud: «[Cf. «Lo ominoso» (1919*h*), *AE*, **17**, pág. 241.]». Las siglas y la letra del año van siempre en cursiva, el tomo en negrita."""
+    todo = ' '.join(x['t'] for x in ps)
+    return len(re.findall(r'\bAE, \d{1,2}, págs?\.', todo)) >= 3 and bool(re.search(r'\{[^{}]{2,60}\}|Strachey|Nota agregada', todo))
+
+
+def de_amorrortu(ps):
+    n = 0
+    its = [(x, x.get('it') or []) for x in ps]
+    marcas = sum(int(q[1]) & 1 for _, it in its for q in it if SIGLAS.match(q[0]))
+    if not marcas or not amorrortu(ps):
+        return 0
+    sis = [int(q[1]) & 1 for _, it in its for q in it if SISTEMAS.match(q[0]) and not re.match(r'^\W*P\W*$', q[0])]
+    sis = sum(sis) >= 3 and sum(sis) >= .1 * len(sis)
+    for x, it in its:
+        t = re.sub(r'(?<=\d{4}, )(\d) (?=ed\.)', r'\1ª ', x['t']) if 'ª ed.' in x['t'] else x['t']
+        if 'Advertencia sobre la edición en castellano»' in t:
+            t = re.sub(r'^(?=\{Cf\. la)', '* ', re.sub(r'(?<= y )(?:7|1|n|ñ|m|r)\.? (?=\d{1,2}\.\})', 'n. ', t))
+        if t != x['t']:
+            x['t'] = t
+            n += 1
+        cam = {}
+        for i, q in enumerate(it):
+            b = int(q[1])
+            sig = it[i + 1][0] if i + 1 < len(it) else ''
+            if SIGLAS.match(q[0]) and (re.match(r'^\d{1,2}[,.;]?$', sig) or sig.startswith('(') and i + 3 < len(it) and it[i + 2][0].startswith('vol')):
+                cam[i] = b | 1
+                k = i + 1 if sig[:1].isdigit() else i + 3
+                if k < len(it) and re.match(r'^\d{1,2}[,.;]?$', it[k][0]) and (k + 1 >= len(it) or re.match(r'^(?:págs?|n[°º]|parte|cap)', it[k + 1][0]) or it[k][0].endswith(',')):
+                    cam[k] = (int(it[k][1]) | 4) & ~1
+            elif ANIO_LETRA.match(q[0]) and not (b & 1 and 0 < i < len(it) - 1 and int(it[i - 1][1]) & int(it[i + 1][1]) & 1 and not re.match(r'^[(\[]', q[0])):
+                cam[i] = (b | 8) & ~1
+            elif re.fullmatch(r'\W*(?:supra|infra)\W*', q[0]) or re.fullmatch(r'\[(?:Agregado|Nota)', q[0]) and re.fullmatch(r'en|agregada', sig) or q[0] == 'agregada' and i and it[i - 1][0] == '[Nota':
+                cam[i] = b | 1                                   # «[*Agregado* en 1915:]», «cf. *supra*, pág. 41»
+            elif i >= 2 and ANIO.match('(' + it[0][0].strip('()') + ')') and re.fullmatch(r'\d{1,2},', q[0]) and re.match(r'^(?:págs?\.|n[°º])', sig) and it[i - 1][0].endswith(','):
+                cam[i] = (b | 4) & ~1                            # «1894 *Neurol. Zbl.*, **13**, nº 10, págs. 362-4»
+            elif sis and SISTEMAS.match(q[0]) and not (0 < i < len(it) - 1 and int(it[i - 1][1]) & int(it[i + 1][1]) & 1):
+                if not re.match(r'^\W*P\W*$', q[0]) or i and re.fullmatch(r'(?:sistemas?|de|del|la|las|el|los|y|entre|a|al)', it[i - 1][0]) and not re.match(r'^[A-Z]\.', sig):
+                    cam[i] = b | 1
+        for i, b in cam.items():
+            if b != int(it[i][1]):
+                if x['it'] is it:
+                    x['it'] = list(it)
+                x['it'][i] = (it[i][0], b) + tuple(it[i][2:])
+                n += 1
+    return n
+
+
+def siglas(ps):
+    """«*GW*, **8**»: las siglas de las ediciones de Freud van en cursiva; si en casi todo el texto lo están, las que quedaron sin marcar también."""
+    g = []
+    for x in ps:
+        it = x.get('it') or []
+        for i, q in enumerate(it):
+            if SIGLAS.match(q[0]) and i + 1 < len(it) and (re.match(r'^\d{1,2}[,.;]?$', it[i + 1][0]) or it[i + 1][0].startswith('(') and i + 3 < len(it) and it[i + 2][0].startswith('vol')):
+                g.append((x, i, int(q[1]) & 1))
+    if len(g) < 4 or sum(s for *_, s in g) < .5 * len(g):
+        return 0
+    for x, i, s in g:
+        if not s:
+            x['it'] = list(x['it'])
+            x['it'][i] = (x['it'][i][0], int(x['it'][i][1]) | 1) + tuple(x['it'][i][2:])
+    return sum(not s for *_, s in g)
+
+
+ANIO = re.compile(r'^[(\[](?:1[89]|20)\d\d[a-z]?[)\]][.,;:]*$')
+SIN_LUGAR = set('la las los el un una unos unas su sus lo le les mi tu este esta estos estas ese esa esos cada todo toda todos todas otro otra otros otras qué que quien quién cualquier nuestro nuestra algún alguna ningún ninguna dicho dicha partir través pesar menudo veces'.split())
+
+
+def anios(ps):
+    """«*Tres ensayos de teoría sexual* (1905d), *AE*, **7**»: el año entre paréntesis no es parte del título."""
+    n = 0
+    for x in ps:
+        it = x.get('it') or []
+        si = [int(q[1]) & 1 for q in it]
+        if sum(si) < 2 or sum(si) > .8 * len(si):
+            continue
+        for i, q in enumerate(it):
+            if si[i] and ANIO.match(q[0]) and i and si[i - 1]:
+                x['it'] = list(x['it'])
+                x['it'][i] = (q[0], int(q[1]) & ~1) + tuple(q[2:])
+                n += 1
+    return n
+
+
+def objeto_a(ps):
+    """El objeto *a* de Lacan: una letra sola no alcanza para medirle la inclinación, pero la frase no deja dudas («el objeto a», «el a imaginario», «i(a)»)."""
+    todo = ' '.join(x['t'] for x in ps)
+    if len(re.findall(r'\b[Oo]bjetos? a\b(?! (?:la|las|los|el|un|una|su|sus)\b)', todo)) + len(re.findall(r"\bi'?\(a\)|\(a\)|\b(?:el|del|un) a\b", todo)) < 3 or len(re.findall(r'Lacan|\b(?:del|al|el|gran) Otro\b', todo)) < 5:
+        return 0
+    n = 0
+    for x in ps:
+        it = x.get('it') or []
+        for i, q in enumerate(it):
+            if q[0].strip('.,;:)»”"(«“\'’') != 'a' or int(q[1]) & 1 or not i:
+                continue
+            ant, sig = nuc(it[i - 1][0]), nuc(it[i + 1][0]) if i + 1 < len(it) else ''
+            fin = not re.search(r'[a-z]$', q[0])
+            if it[i - 1][0][-1:] in '.,;:' or not fin and (sig in SIN_LUGAR or re.search(r'(?:ar|er|ir|arse|erse|irse|arlo|arla|erlo|erla)$', sig)):
+                continue
+            if ant in ('objeto', 'objetos', 'pequeño', 'petit') or ant in ('el', 'del', 'un', 'al') and sig not in ('priori', 'posteriori') or ant == 'como' and sig in ('imaginario', 'minúscula'):
+                x['it'] = list(x['it'])
+                x['it'][i] = (q[0], int(q[1]) | 1) + tuple(q[2:])
+                n += 1
+    return n
+
+
+CIUDAD = re.compile(r'^(?:Madrid|Barcelona|Buenos|Bs|México|Mexico|London|Londres|París|Paris|Bogotá|Lima|Caracas|Montevideo|Rosario|Córdoba|Bilbao|Valencia|Sevilla'
+                    r'|Washington|Boston|Chicago|Cambridge|Oxford|Berlin|Berlín|Leipzig|Wien|Viena|Roma|Milán|Milano|Ginebra|Nueva|New|San|La|Santiago|Filadelfia|Philadelphia'
+                    r'|Siglo|Paidós|Paidos|Amorrortu|Gedisa|Kairós|Herder|Manantial|FCE|Eudeba|EUDEBA|Alianza|Taurus|Grijalbo|Morata|Losada|Jossey-Bass|Wiley|Guilford|Routledge'
+                    r'|Springer|Biblioteca|Fondo)[,.:;]?$')
+DE_A_DOS = {'Siglo': 'XX', 'Biblioteca': 'Nueva', 'Fondo': 'de', 'Buenos': 'Aires', 'Bs': 'As', 'Nueva': 'York', 'New': 'York', 'San': 'Francisco', 'La': 'Plata'}
+
+
+def sin_cola(ps):
+    """La cursiva de un título no sigue en el número de página, en el año ni en la ciudad: «*Ibid.*, pág. 128», «*Los crímenes de la paz*, México, Siglo XXI»."""
+    n = 0
+    for x in ps:
+        it = x.get('it') or ()
+        if len(it) < 3 or not any(int(w[1]) & 1 for w in it) or all(int(w[1]) & 1 for w in it if nuc(w[0])):
+            continue
+        k, nuevo = 0, None
+        while k < len(it):
+            if not int(it[k][1]) & 1:
+                k += 1
+                continue
+            e = k
+            while e + 1 < len(it) and int(it[e + 1][1]) & 1:
+                e += 1
+            corte, num = None, 0
+            for j in range(k + 1, e + 1):
+                w, a = it[j][0], it[j - 1][0]
+                resto = [z[0] for z in it[j:e + 1]]
+                if re.fullmatch(r'[(\[]?(?:[Pp]ágs?|[Pp]ags?|pp?)\.?', w) and (j == e or re.match(r'^[\dIVXLCivxlc]+', it[j + 1][0])) or re.fullmatch(r'pp?\.\d+.*|págs?\.\d+.*', w):
+                    corte = j
+                elif re.match(r'^\d', w) and all(re.fullmatch(r'[(\[]?\d[\d.,;:()/–-]*', z) for z in resto):      # «Family Process, 18, 3-28, 1979»: el tomo puede ir en cursiva; lo demás, no
+                    corte = j + (1 if re.search(r'[^\W\d][,.]?$', a) and not re.fullmatch(r'[(\[]?(?:1[5-9]|20)\d\d\D*', w) and len(resto) > 1 else 0) if len(resto) > 1 or re.fullmatch(r'(?:1[5-9]|20)\d\d\D*', w) and re.search(r'[,.]$', a) else None
+                elif re.search(r'[,.:]["”»]?$', a) and CIUDAD.match(w) and len(resto) <= 9 and j - k >= 2:
+                    c0 = re.sub(r'\W', '', w)
+                    if c0 not in DE_A_DOS or j < e and re.match(DE_A_DOS[c0], it[j + 1][0]):
+                        corte = j
+                if corte is not None:
+                    break
+            if corte is not None and corte <= e:
+                nuevo = nuevo or list(it)
+                for j in range(corte, e + 1):
+                    nuevo[j] = (nuevo[j][0], int(nuevo[j][1]) & ~1) + tuple(nuevo[j][2:])
+                n += 1
+            k = e + 1
+        if nuevo:
+            x['it'] = nuevo
+    return n
+
+
 def _enteras(it):
     """Las palabras de los renglones, con las cortadas por el guion ya unidas: [(letras, ¿cursiva?, dudas)]."""
     src = []
@@ -300,7 +578,7 @@ def _envolver(ws, si, bit, limites, abre, cierra, borde):
             i += 1
             continue
         j = i
-        while j + 1 < len(ws) and si[j + 1] & bit and si[j + 1] & limites == si[i] & limites:
+        while j + 1 < len(ws) and si[j + 1] & bit and si[j + 1] & limites == si[i] & limites and not (borde and ws[j + 1][:1] == '{'):      # «*de reflujo* {*rückläufig*}»
             j += 1
         while not nuc(ws[j]):
             j -= 1
@@ -309,7 +587,7 @@ def _envolver(ws, si, bit, limites, abre, cierra, borde):
             m2 = re.match(r'^[)\]»”"’]+', z)                     # lo que se abrió adentro se cierra adentro
             if m2 and any(c in m for c in '([«“'):
                 z = z[m2.end():]
-            if i == 0 and j == len(ws) - 1:                      # todo el párrafo: con su punto
+            if i == 0 and j == len(ws) - 1 and not (a[-1:] == '(' and z[:1] == ')'):      # todo el párrafo: con su punto
                 z = ''
             if m:
                 ws[i] = a + abre + ws[i][len(a):]
@@ -333,6 +611,9 @@ def poner(t, it, sin=0, html=False):
         if i not in si:
             si[i] = si.get(i - 1, 0) & si.get(i + 1, 0) if w else 0
     # la viñeta y los guiones del principio no llevan marca
+    for i, w in enumerate(ws):                                   # «(1905*d*)»: la letra del año, en Amorrortu
+        if si[i] & 8 and not si[i] & 5:
+            ws[i] = re.sub(r'(\d{4})([a-z])(?![a-z])', lambda m: m[1] + C + m[2] + D, w, count=1)
     _envolver(ws, si, 1, 6, C, D, True)
     # BORDE no reconoce los asteriscos ya puestos como parte de la palabra: la negrita se pone por palabras enteras, sin los signos del final
     i = 0

@@ -65,6 +65,24 @@ def _tramo(med, ren, piso, k=18.0, cambio=3.2, entra=None, sale=None):
     return out
 
 
+def parejo(g, k):
+    """Una foto con sombra, o una hoja gris: se divide por la claridad que tiene el papel en cada lugar y se emparejan los trazos. Si el papel ya es
+    blanco, la imagen queda como está. k: puntos de la imagen por punto tipográfico. Devuelve (imagen, ¿la cambió?)."""
+    import cv2
+    e = max(1, int(round(k)))
+    ch = cv2.resize(g, (max(1, g.shape[1] // e), max(1, g.shape[0] // e)), interpolation=cv2.INTER_AREA)
+    f = cv2.morphologyEx(ch, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+    f = cv2.GaussianBlur(cv2.medianBlur(f, 21), (0, 0), 6)
+    b = f[f.shape[0] // 20:-max(1, f.shape[0] // 20), f.shape[1] // 20:-max(1, f.shape[1] // 20)]
+    if b.size < 100 or float(np.percentile(b, 35)) > 212:        # más de la mitad del papel es blanco
+        return g, False
+    grande = lambda x: cv2.resize(x, (g.shape[1], g.shape[0]), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+    t = 1 - np.clip(g.astype(np.float32) / np.maximum(grande(f), 12), 0, 1)
+    m = cv2.dilate(cv2.resize(t, (ch.shape[1] * 2, ch.shape[0] * 2), interpolation=cv2.INTER_AREA), np.ones((25, 25), np.uint8))
+    t = np.clip((t / np.maximum(grande(cv2.GaussianBlur(m, (0, 0), 14)), .18) - .12) / .75, 0, 1)
+    return (255 - 255 * t).astype(np.uint8), True
+
+
 def aclarar(g, k):
     """Da vuelta las franjas oscuras con letra blanca (el título de un cuadro, un rótulo): los lectores las leen mal o las saltean. Cambia la
     imagen y devuelve cuántas dio vuelta. k: píxeles por punto."""

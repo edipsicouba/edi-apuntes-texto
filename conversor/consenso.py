@@ -13,6 +13,8 @@ import os
 import re
 import subprocess
 
+import numpy as np
+
 from . import sentido
 
 L = "A-Za-zÁÉÍÓÚÜÑáéíóúüñÀÂÃÇÈÊËÌÎÏÒÔÕÖÙÛŸŒÆÄàâãçèêëìîïòôõöùûÿœæäßåøºª"
@@ -65,6 +67,21 @@ def renglones(ws):
         v = sorted(d[k], key=lambda w: w[0])
         out.append(dict(w=v, x0=min(w[0] for w in v), y0=min(w[1] for w in v), x1=max(w[2] for w in v), y1=max(w[3] for w in v), b=k[:2]))
     return out
+
+
+def pendiente(ws):
+    """Lo torcida que está la hoja: cuánto bajan los renglones largos por cada punto que avanzan. 0 si no se ponen de acuerdo."""
+    v = []
+    for r in renglones(ws):
+        g = [w for w in r['w'] if sum(c.isalnum() for c in w[4]) > 2]
+        if len(g) >= 4 and r['x1'] - r['x0'] > 110:
+            x, y = np.array([(w[0] + w[2]) / 2 for w in g]), np.array([(w[1] + w[3]) / 2 for w in g])
+            v.append(float(np.polyfit(x, y, 1)[0]))
+    if len(v) < 6:
+        return 0.0
+    v.sort()
+    s, disp = v[len(v) // 2], v[3 * len(v) // 4] - v[len(v) // 4]
+    return s if disp < .35 * abs(s) + .008 and abs(s) < .25 else 0.0
 
 
 def nucleo(t):
@@ -1017,6 +1034,16 @@ class Lexico:
                 j = a + b
                 if len(j) > 2 and not self.es(j) and self.z.get(j, 0) < 3.7 and j not in self.v:
                     self.pegadas.setdefault(j, a + ' ' + b)
+        for a in 'entre sobre desde hasta hacia para sin según durante mediante contra ante bajo tras a al del es'.split():      # «entrelos», «hastala», «alos»
+            for b in 'el la lo los las que un una su sus'.split():
+                j = a + b
+                if j not in ('ala', 'alas', 'ale', 'esa', 'alla') and not self.es(j) and self.z.get(j, 0) < 3.7 and j not in self.v:
+                    self.pegadas.setdefault(j, a + ' ' + b)
+        for j in '''a_través a_menudo por_eso por_ello en_tanto es_más a_todos a_todas a_todo de_ellas de_ellos de_ella a_veces a_partir a_pesar sin_embargo en_cambio por_lo por_qué
+                 no_se se_va se_le se_les no_le no_les no_me lo_que de_esta de_este de_esto de_estos de_estas en_este en_esta a_este a_esta de_cada en_cada'''.split():
+            k = j.replace('_', '')
+            if not self.es(k) and self.z.get(k, 0) < 3.7:
+                self.pegadas.setdefault(k, j.replace('_', ' '))
 
     def existe(self, w):
         return self.P.conocida(w) or w.lower() in self.v or w in self.nombres
@@ -1233,20 +1260,31 @@ def tramos(rs):
     out = []
     for r in rs:
         al = max(1, r['y1'] - r['y0'])
-        act = None
-        for x0, x1, t, *k in r['l']:
+        act, suyos = None, []
+        for j, (x0, x1, t, *k) in enumerate(r['l']):
             if act and x0 - act['x1'] < 1.5 * al:
                 act['t'] += ' ' + t
                 act['x1'] = max(act['x1'], x1)
                 act['l'].append((x0, x1, t, *k))
+                suyos[-1][1].append(j)
             else:
                 act = dict(t=t, x0=x0, y0=r['y0'], x1=x1, y1=r['y1'], c=r['c'], n=False, l=[(x0, x1, t, *k)])
+                suyos.append((act, [j]))
                 for k_ in ('tam', 'h'):
                     if r.get(k_):
                         act[k_] = r[k_]
                 if r.get('tx') and t == '•':
                     act['tx'] = r['tx']
                 out.append(act)
+        n = len(r['l'])                                          # lo que se midió de cada palabra (el grueso, la inclinación) va con ella
+        for act, js in suyos:
+            if r.get('mg') and len(r['mg'][0]) == n:
+                act['mg'] = [[v[j] for j in js] for v in r['mg']]
+            if r.get('mi') and len(r['mi']) == n:
+                act['mi'] = [r['mi'][j] for j in js]
+            for k_ in ('eje', 'orig') if len(suyos) == 1 else ('eje',):
+                if r.get(k_):
+                    act[k_] = r[k_]
     for r in out:                                                # negritas y subrayados, del pedazo
         con = [int(q[4]) for q in r['l'] if len(q) > 4 and any(ch.isalnum() for ch in q[2])]
         if con:

@@ -40,6 +40,7 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -306,7 +307,20 @@ def base(limite):
     if solo and solo[0].startswith('mixtos'):                 # «mixtos/40»: los digitales con alguna hoja escaneada (grupo «m» de la lista), en 40 partes
         partes = int((solo[0].split('/') + ['40'])[1])
         solo = ['mixtos']
-    lista = [x for x in por_id.values() if not solo or solo == ['mixtos'] or x['id'] in solo]
+    if solo and re.match(r'armar/\d+$', solo[0]):                       # «armar/20»: arma todo de nuevo con lo ya leído, sin volver a leer
+        from . import armar
+        return armar.tanda(por_id, PARTE, int(solo[0].split('/')[1]), max(TRABAJOS, os.cpu_count() or 1))
+    sueltas = {}
+    if solo and re.match(r'(?:hojas|pendientes)/\d+$', solo[0]):      # «hojas/40»: solo algunas hojas de algunos textos; «pendientes/40»: los textos que faltaron
+        cual, n = solo[0].split('/')
+        partes = int(n)
+        import gzip
+        import json
+        with gzip.open(os.path.join(os.path.dirname(__file__), cual + '.json.gz'), 'rt', encoding='utf-8') as f:
+            sueltas = json.load(f)                                # {id: [hoja, …]} o [id, …]
+        solo = list(sueltas)
+        sueltas = sueltas if isinstance(sueltas, dict) else {}
+    lista = [x for x in por_id.values() if not solo or solo == ['mixtos'] or x['id'] in set(solo)]
     peso = lambda x: x['mb'] + 1.5
     if MODO == 'consenso':                                    # segunda lectura: solo los textos de la lista (páginas a leer e idioma)
         os.environ['LECTURA'] = 'consenso'
@@ -318,6 +332,9 @@ def base(limite):
         # desde el 1/1/2027 los digitales se leen de nuevo todos: el programa ahora mira también negritas, subrayados, ítems, tablas y alineación
         lista = [dict(hay.get(i, dict(id=i, falta=1)), pags=v[0], idioma=v[1], grupo=v[2] if len(v) > 2 else 's', solo_ocr=False)
                  for i, v in seg.items() if not solo or i in solo or solo == ['mixtos'] and len(v) > 3]
+        for x in lista:
+            if sueltas.get(x['id']):
+                x.update(hojas=sueltas[x['id']], pags=len(sueltas[x['id']]))
         if solo == ['mixtos']:
             for x in lista:
                 x['pags'] = seg[x['id']][3]                   # lo que tardó la primera vez, en hojas

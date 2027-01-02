@@ -254,13 +254,186 @@ def _suelto(t, m):
     return max(antes.rfind(x) for x in ABREN[s]) <= max(antes.rfind(s), antes.rfind('"') if antes.count('"') % 2 == 0 else -1)
 
 
+PARECE = {'1': "1lIi!'’|t", '0': '0oOQ°º', '2': '2zZ?”', '3': '3s?°$', '4': '4aA', '5': '5sS$', '6': '6bG', '7': '7?/Y', '8': '8B&g', '9': '9gq?°º'}
+MAL_ABRE = re.compile(r"^(?:[•*°ºª?!’‘'\"“”´`.,:;·»«|~^—–-]{1,2}|[oOeElIitsS0-9]{1,2}[.)]?)\s?(?=[«“\"(\[¿¡{]*[A-ZÁÉÍÓÚÑ])")
+
+
+def _abre(q):
+    m = ABRE.match(q['t']) or ABRE_MIN.match(q['t'])
+    n = numero(re.match(f'^[{CIFRA}]*', q['t']).group()) if m else ''
+    return int(n) if n.isdigit() else None
+
+
+def al_pie(ps):
+    """Los números de las notas al pie que se perdieron o se leyeron mal: «• En el número 1 de la revista…», justo antes de «¹⁰ Paul Éluard…», es la ⁹; un
+    «distintas.2» con un «2 No hay duda…» al pie son la llamada y su nota; y si el texto llama a la ¹² y abajo hay un párrafo en letra chica sin número, es esa.
+    ps: los párrafos de una hoja."""
+    txt = [q for q in ps if not q.get('tabla') and len(q['t']) > 3]
+    if len(txt) < 2:
+        return 0
+    v = sorted((q['c'], len(q['t'])) for q in txt)
+    tot, ac, cuerpo = sum(n for _, n in v), 0, v[-1][0]
+    for c_, n in v:
+        ac += n
+        if ac >= .5 * tot:
+            cuerpo = c_
+            break
+    n, abren = 0, {}
+    for k, q in enumerate(ps):
+        m = re.match(f'^(\\d{{1,2}})([{CIFRA}]{{1,3}})(?=\\s)', q['t'])
+        if m and numero(m.group(2)).startswith(m.group(1)):      # «5⁵⁰ Este concepto…»
+            q['t'] = q['t'][m.end(1):]
+    for k, q in enumerate(ps):
+        s = _abre(q)
+        if s is not None and k:
+            abren.setdefault(s, k)
+    # la llamada y la nota, las dos como números comunes
+    for k in range(1, len(ps)):
+        q = ps[k]
+        m = re.match(r'^(\d{1,3})[.)]?\s+(?=[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ])', q['t'])
+        if not m or q.get('tabla') or q['c'] > .95 * cuerpo or int(m.group(1)) in abren or k < .3 * len(ps):
+            continue
+        s = m.group(1)
+        lug = [(x, y) for x in ps[:k] if not x.get('tabla') for y in re.finditer(rf'(?<=[a-záéíóúñü»”"’)\]])([.,;:]?){s}(?=[\s.,;:)»]|$)', x['t'])]
+        ya = [1 for x in ps[:k] for y in re.finditer(f'[{CIFRA}]{{1,3}}', x['t']) if numero(y.group()) == s]
+        if len(lug) == 1 and not ya:
+            x, y = lug[0]
+            x['t'] = x['t'][:y.end(1)] + propio(s) + x['t'][y.end():]
+            q['t'] = propio(s) + ' ' + q['t'][m.end():]
+            abren[int(s)] = k
+            n += 1
+    # el comienzo de una nota, leído como otra cosa
+    llama = []
+    for k, q in enumerate(ps):
+        if not q.get('tabla'):
+            llama += [int(numero(m.group())) for m in re.finditer(f'[{CIFRA}]{{1,3}}', q['t']) if numero(m.group()).isdigit() and not (m.start() == 0 and _abre(q) is not None)]
+    for s, k in sorted(abren.items()):
+        a = ps[k - 1] if k else None
+        m = a and not a.get('tabla') and _abre(a) is None and MAL_ABRE.match(a['t'])
+        if m and k > 1 and s > 1 and s - 1 not in abren and abs(a['c'] - ps[k]['c']) < .1 * ps[k]['c'] and (s - 1 in llama or a['c'] < .95 * cuerpo):
+            a['t'] = propio(str(s - 1)) + ' ' + a['t'][m.end():]
+            abren[s - 1] = k - 1
+            n += 1
+    # el número de la nota mal leído: «18 Véase…» justo después de la ¹⁵, cuando el texto llama a la ¹⁶
+    for s in [s for s in dict.fromkeys(llama) if s not in abren and s - 1 in abren]:
+        for j in range(abren[s - 1] + 1, len(ps)):
+            q = ps[j]
+            m = re.match(rf'^(\d{{1,3}}|[{CIFRA}]{{1,3}})[.)]?\s*(?=[«“"(\[¿¡{{]*[A-ZÁÉÍÓÚÑ])', q['t'])
+            x = (m.group(1) if m.group(1)[0].isdigit() else numero(m.group(1))) if m else ''
+            if m and x.isdigit() and int(x) + 1 in abren and int(x) > s and abren[int(x) + 1] > j:
+                break                                            # «⁵¹ …», «⁵² …»: está bien leído; la que falta es otra
+            if m and x.isdigit() and int(x) != s and int(x) not in llama and q['c'] < .95 * cuerpo and not q.get('tabla'):
+                abren.pop(int(x), None)
+                q['t'] = propio(str(s)) + ' ' + q['t'][m.end():]
+                abren[s] = j
+                n += 1
+                break
+            if _abre(q) is not None:
+                break
+    # una llamada sin nota, y al pie un párrafo en letra más chica, sin número, donde tendría que estar
+    for s in [s for s in dict.fromkeys(llama) if s not in abren]:
+        donde = max(k for k, q in enumerate(ps) if propio(str(s)) in q['t'])
+        antes, desp = max((k for x, k in abren.items() if x < s), default=donde), min((k for x, k in abren.items() if x > s), default=len(ps))
+        can = [k for k in range(max(antes, donde) + 1, desp) if ps[k]['c'] < .93 * cuerpo and not ps[k].get('tabla') and not ps[k].get('mar') and len(ps[k]['t']) > 25 and re.match(r'^[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ]', ps[k]['t'])]
+        chicas = [k for k in range(donde + 1, desp) if ps[k]['c'] < .93 * cuerpo and not ps[k].get('tabla')]
+        if not (chicas and re.match(r'^[a-záéíóúñ]', ps[chicas[0]]['t'])):      # si al pie sigue una nota de la hoja anterior, no se sabe cuál de sus párrafos abre la otra
+            can = [k for k in can if k == can[0] or ps[k - 1]['c'] >= .93 * cuerpo]
+        sobra = [x for x in dict.fromkeys(llama) if x not in abren and x != s]
+        if len(can) == 1 and not sobra and (can[0] == antes + 1 or ps[can[0] - 1]['c'] >= .93 * cuerpo or can[0] == desp - 1):
+            ps[can[0]]['t'] = propio(str(s)) + ' ' + ps[can[0]]['t']
+            abren[s] = can[0]
+            n += 1
+    return n
+
+
+def por_texto(hojas_):
+    """La numeración de las notas al pie, con todo el texto a la vista: entre la 2 de la hoja anterior y la 4 de la que sigue está la 3, aunque se haya leído
+    «2 En mi ensayo…». hojas_: [párrafos de cada hoja]. Devuelve cuántas corrigió; en esas hojas se vuelve a buscar la llamada."""
+    L = []
+    for i, ps in enumerate(hojas_):
+        txt = [q for q in ps if not q.get('tabla') and len(q['t']) > 3]
+        if len(txt) < 2:
+            continue
+        cuerpo = max(txt, key=lambda q: len(q['t']))['c'] if len(txt) < 4 else sorted(q['c'] for q in txt for _ in range(1 + len(q['t']) // 80))[sum(1 + len(q['t']) // 80 for q in txt) // 2]
+        for k, q in enumerate(ps):
+            if q.get('tabla') or not k:
+                continue
+            s = _abre(q)
+            m = re.match(r'^(\d{1,3})[.)]?\s+(?=[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ])', q['t']) if s is None and q['c'] < .95 * cuerpo and k > .3 * len(ps) else None
+            if s is not None or m:
+                L.append([i, q, s if s is not None else int(m.group(1)), m])
+    n, cambio = 0, set()
+    for a, x, b in zip(L, L[1:], L[2:]):
+        if b[2] - a[2] == 2 and x[2] != a[2] + 1 and b[0] - a[0] <= 6:
+            x[2] = a[2] + 1
+            q = x[1]
+            q['t'] = propio(str(x[2])) + ' ' + (q['t'][x[3].end():] if x[3] else re.sub(f'^[{CIFRA}]{{1,3}}\\s*', '', q['t']))
+            cambio.add(x[0])
+            n += 1
+    for i in cambio:
+        completar(hojas_[i])
+    return n
+
+
+def _planas(ps):
+    """Las notas al pie numeradas con cifras comunes («23. Se retoma esta cuestión…»): {posición del párrafo: número}. Tienen que ir en letra más chica, al final y de una en una."""
+    txt = [q for q in ps if not q.get('tabla') and len(q['t']) > 3]
+    if len(txt) < 3:
+        return {}
+    v = sorted((q['c'], len(q['t'])) for q in txt)
+    tot, ac, cuerpo = sum(n for _, n in v), 0, v[-1][0]
+    for c_, n in v:
+        ac += n
+        if ac >= .5 * tot:
+            cuerpo = c_
+            break
+    out = {}
+    for k, q in enumerate(ps):
+        m = re.match(r'^(\d{1,3})[.)]\s+(?=[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ])', q['t'])
+        if m and k > .3 * len(ps) and not q.get('tabla') and q['c'] < .95 * cuerpo:
+            out[k] = int(m.group(1))
+    ns = list(out.values())
+    return out if ns and all(b == a + 1 for a, b in zip(ns, ns[1:])) else {}
+
+
 def completar(ps):
     """ps: párrafos de una página ([{'t', …}]). Una nota al pie sin llamada en el texto: si entre las dos vecinas hay una sola
     palabra que termina en un signo que no cierra nada, ahí estaba. Devuelve cuántas repuso."""
     pie = [int(numero(m.group())) for q in ps for m in [ABRE.match(q['t'])] if m and numero(m.group()).isdigit()]
+    hasta_ = next((k for k, q in enumerate(ps) if ABRE.match(q['t'])), len(ps))
+    if not pie:
+        planas = _planas(ps)
+        hasta_ = min(planas, default=0)
+        arriba = {int(numero(m.group())) for q in ps[:hasta_] for m in re.finditer(f'[{CIFRA}]{{1,3}}', q['t']) if numero(m.group()).isdigit()}
+        pie = list(planas.values()) if arriba & set(planas.values()) else []
     if not pie:
         return 0
+    ps = ps[:hasta_]
     n = 0
+    lug = {}
+    for i, q in enumerate(ps):
+        if ABRE.match(q['t']):
+            break
+        for m in re.finditer(f'[{CIFRA}]{{1,3}}', q['t']):
+            x = numero(m.group())
+            if x.isdigit():
+                lug.setdefault(int(x), (i, m.start()))
+    faltan, corrida = [s for s in dict.fromkeys(pie) if s not in lug], []
+    for s in faltan:                                             # «…que todo ser” … de influencia”»: dos seguidas que faltan y dos lugares, en ese orden
+        if corrida and s == corrida[-1][-1] + 1:
+            corrida[-1].append(s)
+        else:
+            corrida.append([s])
+    for v in corrida:
+        if len(v) < 2 or v[0] - 1 not in lug and v[-1] + 1 not in lug:
+            continue
+        desde = max((x for k, x in lug.items() if k < v[0]), default=(0, -1))
+        hasta = min((x for k, x in lug.items() if k > v[-1]), default=(10 ** 6, 0))
+        cand = [(i, m) for i, q in enumerate(ps) for m in SOBRA.finditer(q['t']) if desde < (i, m.start()) < hasta and _suelto(q['t'], m)]
+        if len(cand) == len(v) and v[0] - 1 in lug and v[-1] + 1 in lug:
+            for s, (i, m) in reversed(list(zip(v, cand))):
+                ps[i]['t'] = ps[i]['t'][:m.start(2)] + propio(str(s)) + ps[i]['t'][m.end(2):]
+                n += 1
     for s in pie:
         lug = {}
         for i, q in enumerate(ps):
@@ -279,9 +452,16 @@ def completar(ps):
             if ABRE.match(q['t']):
                 break
             cand += [(i, m) for m in SOBRA.finditer(q['t']) if desde < (i, m.start()) < hasta and _suelto(q['t'], m)]
+        if not cand and s > 9:                                   # «Éluard,io que hubo de recoger»: la ¹⁰
+            mal = re.compile(r'(?<=[^\W\d_][.,;:»”")])()(' + ''.join(f'[{re.escape(PARECE[d])}]' for d in str(s)) + r')(?=[\s.,;:)»]|$)')
+            for i, q in enumerate(ps):
+                if ABRE.match(q['t']):
+                    break
+                cand += [(i, m) for m in mal.finditer(q['t']) if desde < (i, m.start()) < hasta]
         if len(cand) == 1:
             i, m = cand[0]
             t = ps[i]['t']
-            ps[i]['t'] = t[:m.start(2)] + propio(str(s)) + t[m.end(2):]
+            punto = '.' if m.group(2)[:1] in '?!' and re.search(r'[a-záéíóúñ]$', t[:m.start(2)]) and re.match(r'\s*$|\s+[«“"(\[¿¡]*[A-ZÁÉÍÓÚÑ]', t[m.end(2):]) else ''      # «infancia.³» leído «infancia?»
+            ps[i]['t'] = t[:m.start(2)] + punto + propio(str(s)) + t[m.end(2):]
             n += 1
     return n

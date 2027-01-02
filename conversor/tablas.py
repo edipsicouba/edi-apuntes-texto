@@ -1064,9 +1064,11 @@ def filas_de(ls):
     out = []
     for f in filas:
         segs = []
+        muchos = sum(_cifra(o['t']) for o in f['v']) >= 4        # una fila de números: cada uno es una celda, aunque estén cerca
+        iguales = collections.Counter(o['t'] for o in f['v'])    # «años | años | años | años»
         for o in sorted(f['v'], key=lambda o: o['x0']):
             a = segs[-1] if segs else None
-            if a and o['x0'] - a['x1'] < 1.8 * max(a['z'], o['z']):
+            if a and o['x0'] - a['x1'] < (.8 if muchos and _cifra(o['t']) and _cifra(a['t']) or iguales[o['t']] >= 4 else 1.8) * max(a['z'], o['z']):
                 a['x1'], a['t'] = max(a['x1'], o['x1']), a['t'] + ' ' + o['t']
                 a['ls'].append(o['l'])
             else:
@@ -1157,6 +1159,13 @@ def _columnas(filas, i):
     return grupo, sorted(cols), j
 
 
+CIFRA = re.compile(r'\s*[-–—+±<>=(]{0,2}[\d.,%\ue000-\ue00a]*[\d\ue000-\ue009][\d.,%\ue000-\ue00a]*[)*]{0,2}(?<![,;])\s*')      # un número suelto en una celda, también con una llamada a nota
+
+
+def _cifra(t):
+    return bool(CIFRA.fullmatch(re.sub(r'\s+(?=[.,]\d)|(?<=\d[.,])\s+', '', t)))      # «3 ,30»
+
+
 def _en_filas(grupo, cols, der):
     """Los renglones del grupo, en filas de la tabla: una celda puede ocupar varios renglones. Devuelve (filas, choques): un choque es una
     columna donde el texto sigue mientras en la otra empieza algo nuevo."""
@@ -1177,9 +1186,13 @@ def _en_filas(grupo, cols, der):
         cerca = sum(s['x1'] > fin - 2.5 * z for s in v)
         lim.append((tope, fin if cerca >= 3 and cerca > .25 * len(v) else tope))
 
+    numericas = set() if k < 3 else {n for n, v in enumerate(porcol) if len(v) >= 3 and all(len(s['t']) < 9 for s in v) and sum(_cifra(s['t']) for s in v) >= .6 * len(v)}
+
     def estado(a, s):                                            # S empieza algo nuevo · C sigue lo de arriba · D no se sabe
         z = max(a['z'], s['z'])
         if s['y'] - a['y'] > 1.3 * paso + 1:
+            return 'S'
+        if s['col'] in numericas:                                # «26» y abajo «24»: un número no sigue en el renglón de abajo
             return 'S'
         tope = lim[s['col']][0] if a['x1'] - a['x0'] < 6 * z else min(lim[s['col']])
         w = (s['x1'] - s['x0']) * (len(s['t'].split(' ')[0]) + 1) / max(1, len(s['t']))
@@ -1215,7 +1228,7 @@ def _en_filas(grupo, cols, der):
         else:
             juntas.append(f)
     filas = juntas
-    if _torcidas(grupo):
+    if len(numericas) < 3 and _torcidas(grupo):                  # tres columnas de números no son dos listas
         return filas, 1.0, 1.0
     return filas, choques / max(1, dobles), dudas / max(1, len(filas))
 

@@ -2,7 +2,7 @@
 las cursivas y los cuadros con lo ya leído, unos minutos. Este modo toma los renglones guardados de cada texto (paquetes de la carpeta privada
 del Drive), pone en su lugar las hojas que se hayan leído otra vez, y arma cada .md con el programa de hoy.
 
-armar.json.gz: {"p": [[archivo del Drive, bytes], …] con los textos enteros, "s": [archivo, …] con las hojas leídas de nuevo,
+armar.json.gz: {"p": [[archivo del Drive, bytes, nombre si es uno suelto], …] con los textos enteros, "s": [archivo, …] con las hojas leídas de nuevo,
 "f": {id: hoja de su ficha}}."""
 import base64
 import collections
@@ -21,13 +21,20 @@ from . import base_md, buzon, hojas
 LET = base_md.LET
 
 
-def _bajar(id_):
+def _bajar(id_, n=0):
+    import tempfile
     for k in range(6):                                       # el buzón atiende de a treinta pedidos: si está lleno, se espera
         try:
-            d = buzon._pedir({'accion': 'bajar', 'id': id_}, intentos=3).get('datos')
-            if d:
-                return base64.b64decode(d)
-        except RuntimeError:
+            if n < 24e6:
+                d = buzon._pedir({'accion': 'bajar', 'id': id_}, intentos=3).get('datos')
+                if d:
+                    return base64.b64decode(d)
+            with tempfile.TemporaryDirectory() as tmp:       # más de 25 MB: lo entrega de a pedazos
+                f = os.path.join(tmp, 'paquete.zip')
+                if buzon.bajar_original(id_, 'head', f, None):
+                    with open(f, 'rb') as g:
+                        return g.read()
+        except (RuntimeError, ValueError, OSError):
             pass
         time.sleep(random.uniform(10, 30) * (k + 1))
     raise RuntimeError('no se pudo bajar el paquete ' + id_)
@@ -66,6 +73,7 @@ def cambiar(pags, nuevas, todas=False):
 
 def uno(args):
     item, b, sueltas, ficha, paquete = args
+    item = dict(item, usos=item.get('usos') or [{}])             # un texto que ya no está en la lista: se arma igual
     t = time.time()
     fila = dict(id=item['id'], titulo=item.get('titulo', ''), tipo=item.get('tipo', 'PDF'), mb=item.get('mb'), claves=[u.get('clave', '') for u in item.get('usos') or ()])
     try:
@@ -91,11 +99,11 @@ def tanda(por_id, parte, partes, trabajos):
     with gzip.open(os.path.join(os.path.dirname(__file__), 'armar.json.gz'), 'rt', encoding='utf-8') as f:
         L = json.load(f)
     carga, mios = [0] * partes, []
-    for a, n in sorted(L['p'], key=lambda x: (-x[1], x[0])):
+    for a, n, *nombre in sorted(L['p'], key=lambda x: (-x[1], x[0])):
         k = min(range(partes), key=lambda i: (carga[i], i))
         carga[k] += n
         if k == parte:
-            mios.append(a)
+            mios.append((a, n, *nombre))
     print(f'Armado: parte {parte + 1} de {partes}, {len(mios)} paquetes', flush=True)
     time.sleep(random.uniform(0, 20))
     sueltas = collections.defaultdict(list)
@@ -107,9 +115,15 @@ def tanda(por_id, parte, partes, trabajos):
     base_md.sentido.pares()
     base_md.sentido.fluidez('de la')
     with cf.ProcessPoolExecutor(max_workers=trabajos) as ex:
-        for a in mios:
-            en = [ex.submit(uno, (por_id.get(i) or dict(id=i, titulo='', tipo='PDF', mb=None, usos=[]), b, sueltas.get(i, ()), (L.get('f') or {}).get(i), n))
-                  for i, b, n in _textos(_bajar(a))]
+        for a, peso, *nombre in mios:
+            try:
+                hay = list(_textos(_bajar(a, peso)))
+            except Exception as e:                               # un paquete que no baja no frena a los demás
+                print('no se pudo bajar', a, type(e).__name__, flush=True)
+                cuenta['paquetes sin bajar'] += 1
+                continue
+            en = [ex.submit(uno, (por_id.get(i) or dict(id=i, titulo='', tipo='PDF', mb=None, usos=[]), b, sueltas.get(i, ()), (L.get('f') or {}).get(i), n or ''.join(nombre)))
+                  for i, b, n in hay]
             for f in cf.as_completed(en):
                 try:
                     i, md, fila = f.result()

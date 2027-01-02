@@ -13,7 +13,7 @@ CIFRA = '\ue000-\ue00a'                                    # diez cifras y el as
 VISIBLE = {CERO + i: c for i, c in enumerate('⁰¹²³⁴⁵⁶⁷⁸⁹*')}
 VOLADA = re.compile(f'[{CIFRA}]')
 PALABRA = re.compile(r'^([^\w]*)(.*?)([^\w]*)$', re.S)
-ABRE = re.compile(rf'^[{CIFRA}]{{1,3}}(?=\s*[^\Wa-záéíóúüñàèìòùâêîôûç\d_]|\s*[«"“¿¡(\[])')   # abre una nota: sigue una mayúscula
+ABRE = re.compile(rf'^[{CIFRA}]{{1,3}}(?=\s*(?:[—–-]\s?)?[^\Wa-záéíóúüñàèìòùâêîôûç\d_]|\s*[«"“¿¡(\[])')   # abre una nota: sigue una mayúscula
 ABRE_MIN = re.compile(rf'^[{CIFRA}]{{1,3}}\s+[a-záéíóúüñ]')    # o una minúscula, si antes terminó la oración
 
 
@@ -233,7 +233,7 @@ def corregir(ns):
     v = [int(x) if x.isdigit() else None for x in ns]
     for i in range(1, len(v) - 1):
         a, b = v[i - 1], v[i + 1]
-        if a is not None and b is not None and b - a == 2 and v[i] != a + 1:
+        if a is not None and b is not None and b - a == 2 and v[i] != a + 1 and '*' not in ns[i]:      # un «*» es otra serie
             v[i] = a + 1
     return [str(b) if b is not None else a for a, b in zip(ns, v)]
 
@@ -262,6 +262,9 @@ def _abre(q):
     m = ABRE.match(q['t']) or ABRE_MIN.match(q['t'])
     n = numero(re.match(f'^[{CIFRA}]*', q['t']).group()) if m else ''
     return int(n) if n.isdigit() else None
+
+
+FIN_ = re.compile(r'[.:;?!…][»”")\]]*$')
 
 
 def al_pie(ps):
@@ -314,6 +317,13 @@ def al_pie(ps):
             a['t'] = propio(str(s - 1)) + ' ' + a['t'][m.end():]
             abren[s - 1] = k - 1
             n += 1
+    for s, k in sorted(abren.items()):                           # «³¹ Aquí, por supuesto…» / «La expresión “conocimiento de receta”…» / «³³ El término…»: la ³²
+        if s + 2 in abren and s + 1 not in abren and abren[s + 2] == k + 2:
+            q = ps[k + 1]
+            if not q.get('tabla') and not q.get('mar') and re.match(r'^[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ]', q['t']) and abs(q['c'] - ps[k]['c']) < .1 * ps[k]['c']:
+                q['t'] = propio(str(s + 1)) + ' ' + q['t']
+                abren[s + 1] = k + 1
+                n += 1
     # el número de la nota mal leído: «18 Véase…» justo después de la ¹⁵, cuando el texto llama a la ¹⁶
     for s in [s for s in dict.fromkeys(llama) if s not in abren and s - 1 in abren]:
         for j in range(abren[s - 1] + 1, len(ps)):
@@ -331,7 +341,7 @@ def al_pie(ps):
             if _abre(q) is not None:
                 break
     # una llamada sin nota, y al pie un párrafo en letra más chica, sin número, donde tendría que estar
-    for s in [s for s in dict.fromkeys(llama) if s not in abren]:
+    for s in [s for s in dict.fromkeys(llama) if s not in abren and not any(re.match(rf'^{s}[.)]\s', q['t']) for q in ps)]:
         donde = max(k for k, q in enumerate(ps) if propio(str(s)) in q['t'])
         antes, desp = max((k for x, k in abren.items() if x < s), default=donde), min((k for x, k in abren.items() if x > s), default=len(ps))
         can = [k for k in range(max(antes, donde) + 1, desp) if ps[k]['c'] < .93 * cuerpo and not ps[k].get('tabla') and not ps[k].get('mar') and len(ps[k]['t']) > 25 and re.match(r'^[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ]', ps[k]['t'])]
@@ -342,6 +352,15 @@ def al_pie(ps):
         if len(can) == 1 and not sobra and (can[0] == antes + 1 or ps[can[0] - 1]['c'] >= .93 * cuerpo or can[0] == desp - 1):
             ps[can[0]]['t'] = propio(str(s)) + ' ' + ps[can[0]]['t']
             abren[s] = can[0]
+            n += 1
+    # «Los datos* que se recogieron…» y al pie «Es importante aclarar que…», en letra más chica y sin su asterisco
+    est = f'[*{propio("*")}]'
+    lug = [k for k, q in enumerate(ps) if not q.get('tabla') for m in re.finditer(rf'(?<=[a-záéíóúñü»”"’)\]]){est}(?=[\s.,;:)»”]|$)', q['t'])]
+    if len(lug) == 1 and not any(re.match(rf'^\W{{0,2}}{est}', q['t']) for q in ps):
+        can = [k for k in range(lug[0] + 1, len(ps)) if ps[k]['c'] < .93 * cuerpo and not ps[k].get('tabla') and not ps[k].get('mar') and not ps[k].get('tit') and len(ps[k]['t']) > 25 and _abre(ps[k]) is None
+               and re.match(r'^[«“"(\[¿¡{]*[A-ZÁÉÍÓÚÑ][a-záéíóúñ]* [a-záéíóúñ]', ps[k]['t']) and not re.match(r'^(?:Cuadro|Tabla|Figura|Fuente|Gráfico|Nota)\b', ps[k]['t'])]
+        if len(can) == 1 and (ps[can[0]].get('ren') or 1) >= 1 and FIN_.search(ps[can[0]]['t']):
+            ps[can[0]]['t'] = propio('*') + ' ' + ps[can[0]]['t']
             n += 1
     return n
 
@@ -370,6 +389,17 @@ def por_texto(hojas_):
             q['t'] = propio(str(x[2])) + ' ' + (q['t'][x[3].end():] if x[3] else re.sub(f'^[{CIFRA}]{{1,3}}\\s*', '', q['t']))
             cambio.add(x[0])
             n += 1
+    if sum(x[3] is None for x in L) >= 3:                        # «7 [Nota agregada en 1930:]» entre la ⁶ y la ⁸: en este texto los números van volados
+        for k, x in enumerate(L):
+            if x[3] is None or not x[1]['t'].startswith(x[3].group(1)):
+                continue
+            a, b = L[k - 1] if k else None, L[k + 1] if k + 1 < len(L) else None
+            if a and a[3] is None and a[2] == x[2] - 1 and x[0] - a[0] <= 4 or b and b[3] is None and b[2] == x[2] + 1 and b[0] - x[0] <= 4 or \
+                    a and b and a[3] is None and b[3] is None and 0 < x[2] - a[2] <= 3 and 0 < b[2] - x[2] <= 3 and x[0] - a[0] <= 4 and b[0] - x[0] <= 4:
+                x[1]['t'] = propio(str(x[2])) + ' ' + x[1]['t'][x[3].end():]
+                x[3] = None
+                cambio.add(x[0])
+                n += 1
     for i in cambio:
         completar(hojas_[i])
     return n
@@ -394,6 +424,11 @@ def _planas(ps):
             out[k] = int(m.group(1))
     ns = list(out.values())
     return out if ns and all(b == a + 1 for a, b in zip(ns, ns[1:])) else {}
+
+
+def _queda(q, m):
+    """La comilla que cierra una cita abierta en la hoja anterior («…hasta el momento» / «en que encontraron […] de todos los males”⁶») no se saca."""
+    return '”' if m.group(2)[:1] == '”' and q.get('viene') and not re.search('[“”]', q['t'][:m.start(2)]) else ''
 
 
 def completar(ps):
@@ -432,7 +467,7 @@ def completar(ps):
         cand = [(i, m) for i, q in enumerate(ps) for m in SOBRA.finditer(q['t']) if desde < (i, m.start()) < hasta and _suelto(q['t'], m)]
         if len(cand) == len(v) and v[0] - 1 in lug and v[-1] + 1 in lug:
             for s, (i, m) in reversed(list(zip(v, cand))):
-                ps[i]['t'] = ps[i]['t'][:m.start(2)] + propio(str(s)) + ps[i]['t'][m.end(2):]
+                ps[i]['t'] = ps[i]['t'][:m.start(2)] + _queda(ps[i], m) + propio(str(s)) + ps[i]['t'][m.end(2):]
                 n += 1
     for s in pie:
         lug = {}
@@ -452,6 +487,14 @@ def completar(ps):
             if ABRE.match(q['t']):
                 break
             cand += [(i, m) for m in SOBRA.finditer(q['t']) if desde < (i, m.start()) < hasta and _suelto(q['t'], m)]
+        if not cand and lug:                                     # «funciones motoras 7. El complejo», «a los que dio lugar,® algo que»
+            comun = re.compile(rf'(?<=[a-záéíóúñü»”)])([.,;:]?)( ?{s}[*?’°º]{{0,2}}|[®©@°ºª*])(?=[.,;:)]*(?:\s|$))')
+            for i, q in enumerate(ps):
+                if ABRE.match(q['t']):
+                    break
+                for m in comun.finditer(q['t']):
+                    if desde < (i, m.start()) < hasta and not (m.group(2)[:1] == ' ' and re.search(r'(?:n[º°]|núm\.?|p?p\.|págs?\.|cap\.|fig\.|tabla|cuadro|figura|capítulo|parte|libro|tomo|vol\.|unidad|siglo|de|los|las|en|a|y|al)$', q['t'][:m.start(1)], re.I)):
+                        cand.append((i, m))
         if not cand and s > 9:                                   # «Éluard,io que hubo de recoger»: la ¹⁰
             mal = re.compile(r'(?<=[^\W\d_][.,;:»”")])()(' + ''.join(f'[{re.escape(PARECE[d])}]' for d in str(s)) + r')(?=[\s.,;:)»]|$)')
             for i, q in enumerate(ps):
@@ -462,6 +505,6 @@ def completar(ps):
             i, m = cand[0]
             t = ps[i]['t']
             punto = '.' if m.group(2)[:1] in '?!' and re.search(r'[a-záéíóúñ]$', t[:m.start(2)]) and re.match(r'\s*$|\s+[«“"(\[¿¡]*[A-ZÁÉÍÓÚÑ]', t[m.end(2):]) else ''      # «infancia.³» leído «infancia?»
-            ps[i]['t'] = t[:m.start(2)] + punto + propio(str(s)) + t[m.end(2):]
+            ps[i]['t'] = t[:m.start(2)] + _queda(ps[i], m) + punto + propio(str(s)) + t[m.end(2):]
             n += 1
     return n

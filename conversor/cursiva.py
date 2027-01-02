@@ -533,6 +533,86 @@ def sin_cola(ps):
     return n
 
 
+NO_TITULO = set("""En De Del Por Para Con Según Como Cf Cfr Véase Ver Y E Pero Al A Desde Sobre Entre Hacia Ya No Si Es Son Dice Trad Traducción Trans Vol Tomo Cap Pág In And Und Et Op Ibid Idem
+    Apud También Asimismo Además Artículo Libro Revista Texto""".split())
+NUMERADOS = set('Escritos Seminario Seminarios Libro Tomo Parte Volumen Estudios Lecturas Conferencias Ensayos Cuadernos Écrits Séminaire Livre'.split())
+VACIAS = set('y o e u a de del la el los las un una en por para con sin que se su sus lo al es no ni si tanto como más pero ya es decir esto eso'.split())
+
+
+_pela = lambda w: re.sub(r'^\W+|\W+$', '', w)
+
+
+def titulos(ps):
+    """Los títulos de la bibliografía van en cursiva enteros: «El yo y *la realidad en la teoría psicoanalítica*», «*Entre París y Buenos* Aires», «en *Escritos* 1.»,
+    «[Vigilar y *castigar*, México». Y una negrita que solo toma «4 y, por tanto,» es una mancha."""
+    n = 0
+    for x in ps:
+        it = x.get('it') or ()
+        if len(it) < 4:
+            continue
+        nuevo, t = None, ' '.join(w[0] for w in it)
+        ref = bool(re.match(r"^(?:[-•*–]\s*|\[?\d{1,3}[\].)]\s*)?(?:[A-ZÁÉÍÓÚÑ]\. ?)*[A-ZÁÉÍÓÚÑ][\w’'-]+,? ", t)) and bool(re.search(r'(?:1[5-9]|20)\d\d', t) or re.match(r'^\d{1,3}\. (?:[A-ZÁÉÍÓÚÑ]\.|[A-ZÁÉÍÓÚÑ][a-záéíóúñ]+ [A-ZÁÉÍÓÚÑ])', t)) and len(it) < 90
+        k = 0
+        while k < len(it):
+            if not int(it[k][1]) & 1:
+                k += 1
+                continue
+            e = k
+            while e + 1 < len(it) and int(it[e + 1][1]) & 1:
+                e += 1
+            reales = sum(bool(nuc(w[0])) for w in it[k:e + 1])
+            pone = []
+            if e > k and e + 1 < len(it) and _pela(it[e][0]) + ' ' + _pela(it[e + 1][0]) in ('New York', 'New Haven', 'New Jersey', 'Buenos Aires', 'Nueva York', 'La Plata', 'La Habana', 'San Pablo', 'Río de', 'Los Angeles', 'Los Ángeles', 'San Francisco') and re.search(r'[.,:;]["”»]?$', it[e - 1][0]):
+                nuevo = nuevo or list(it)                        # «*Diffusion of Innovations. New* York: Free Press»
+                nuevo[e] = (nuevo[e][0], int(nuevo[e][1]) & ~1) + tuple(nuevo[e][2:])
+                n += 1
+                k = e + 1
+                continue
+            # el final
+            if e + 1 < len(it) and not re.search(r'[.,;:)»”?!\]]$', it[e][0]):
+                w = it[e + 1][0]
+                if _pela(it[e][0]) in NUMERADOS and re.fullmatch(r'\d{1,2}[.,;:)]?', w):
+                    pone.append(e + 1)
+                elif ref and reales >= 3 and re.match(r'^[^\W\d_]', w) and not CIUDAD.match(w) and _pela(w) not in NO_TITULO and _pela(w).lower() not in ('en', 'in', 'ed', 'eds', 'trad', 'vol', 'op', 'pp', 'pág', 'págs', 'por', 'y', 'and'):
+                    if re.search(r'[.,;:?!]$', w) or e + 2 == len(it):
+                        pone.append(e + 1)
+                    elif _pela(w).lower() in VACIAS and e + 2 < len(it) and re.fullmatch(r'[a-záéíóúñü]+[.,;:?!]', it[e + 2][0]):
+                        pone += [e + 1, e + 2]
+            # el principio
+            if (ref or k and '[' in ''.join(w[0] for w in it[max(0, k - 3):k])) and reales >= (3 if ref else 1) and re.match(r'^[a-záéíóúñ]', it[k][0]):
+                j, v = k - 1, []
+                while j >= 0 and len(v) < 4 and not re.search(r'[.,:;)»”\]]$', it[j][0]) and nuc(it[j][0]) and not re.search(r'\d', it[j][0]):
+                    v.append(j)
+                    if re.match(r'^[\[«“(]', it[j][0]):
+                        break
+                    j -= 1
+                if 0 < len(v) < 4 and j >= 0 and re.match(r'^[\[¿¡«“(]*[A-ZÁÉÍÓÚÑ]', it[v[-1]][0]) and _pela(it[v[-1]][0]) not in NO_TITULO and not re.match(r'^[«“(]', it[v[-1]][0]) and (ref or it[v[-1]][0][:1] == '[') and not re.search(r'\]$', it[v[-1]][0]):
+                    pone += v
+            if pone:
+                nuevo = nuevo or list(it)
+                for j in pone:
+                    nuevo[j] = (nuevo[j][0], int(nuevo[j][1]) | 1) + tuple(nuevo[j][2:])
+                n += 1
+            k = e + 1
+        it = nuevo or it
+        fuertes = [bool(int(w[1]) & 4) for w in it]
+        if any(fuertes) and sum(fuertes) < .3 * len(it):
+            k = 0
+            while k < len(it):
+                e = k
+                while e < len(it) and fuertes[e]:
+                    e += 1
+                if k < e <= k + 6 and k and not re.search(r'[.:!?…][)»”]*$', it[k - 1][0]) and not any(w[0] != w[0].lower() for w in it[k:e]) and all(_pela(w[0]).lower() in VACIAS or re.fullmatch(r'\W*\d{0,2}\W*', w[0]) for w in it[k:e]) and any(_pela(w[0]).lower() in VACIAS for w in it[k:e]):
+                    nuevo = nuevo or list(it)
+                    for j in range(k, e):
+                        nuevo[j] = (nuevo[j][0], int(nuevo[j][1]) & ~4) + tuple(nuevo[j][2:])
+                    n += 1
+                k = max(e, k + 1)
+        if nuevo:
+            x['it'] = nuevo
+    return n
+
+
 def _enteras(it):
     """Las palabras de los renglones, con las cortadas por el guion ya unidas: [(letras, ¿cursiva?, dudas)]."""
     src = []

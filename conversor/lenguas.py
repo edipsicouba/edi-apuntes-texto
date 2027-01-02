@@ -152,6 +152,35 @@ def parecida(w, l):
 
 
 @functools.lru_cache(None)
+def _puntas(l):
+    """Las palabras del idioma por sus primeras y sus últimas cinco letras."""
+    ini, fin = {}, {}
+    for w, f in lista(l).items():
+        if len(w) >= 6 and f > 2e-7:
+            ini.setdefault(w[:5], []).append(w)
+            fin.setdefault(w[-5:], []).append(w)
+    return ini, fin
+
+
+@functools.lru_cache(50000)
+def completa(w, l, abreviada=False):
+    """Le faltan una o dos letras en una punta: «ychiatry», «therap:»."""
+    x, L = w.lower(), lista(l)
+    if len(x) < 6 or existe(x) > (3e-8 if abreviada else 1e-6):
+        return None
+    m = re.match(r'(?:un|in|re|non|dis|over|under|mis|self|inter|super)(?=.{5})', x) if l == 'en' else None
+    if m and x not in L:
+        z = parecida(x[m.end():], l)
+        if z:
+            return m[0] + z                                      # «unasserlive»
+    ini, fin = _puntas(l)
+    v = [y for y in fin.get(x[-5:], ()) if y.endswith(x) and len(y) - len(x) <= (2 if len(x) > 6 else 1)] if not w[0].isupper() else []
+    v += [y for y in ini.get(x[:5], ()) if y.startswith(x) and len(y) - len(x) == 1]
+    v.sort(key=lambda y: -L[y])
+    return v[0] if v and L[v[0]] > 30 * existe(x) and (len(v) == 1 or L[v[0]] > 20 * L[v[1]]) else None
+
+
+@functools.lru_cache(None)
 def castellano():
     import wordfreq
     return {w: f for w, f in wordfreq.get_frequency_dict('es', wordlist='best').items() if f >= 1e-8}
@@ -241,7 +270,9 @@ def corregir(t, it, es, conocida, nombres=()):
                 hechas.add(k)
                 vec = [nu(ws[z]) for z in (k - 1, k + 1) if 0 <= z < len(ws) and nu(ws[z])]
                 propio = any(esta(z, l) and castellano().get(z.lower(), 0) < 1e-4 and peso(z, l) > peso(z, 'en') + .5 for z in vec)      # al lado tiene una palabra que es solo de ese idioma
-                if y and y != x and l == 'fr' and x == llana(x) and x not in _dudosas(l) and lista(l)[y] > 5 * lista(l).get(x, 1) and (propio or not caste_(x) and lista('en').get(x, 0) < lista(l)[y]):      # «Resume du cours»: résumé
+                if y and y != x and l == 'de' and lista(l)[y] > 50 * lista(l).get(x, 1):
+                    cambios[k] = _como(w, y)                     # «Zeitgemässes uber Krieg»: über
+                elif y and y != x and l == 'fr' and x == llana(x) and x not in _dudosas(l) and lista(l)[y] > 5 * lista(l).get(x, 1) and (propio or not caste_(x) and lista('en').get(x, 0) < lista(l)[y]):      # «Resume du cours»: résumé
                     cambios[k] = _como(w, y)
                 else:
                     firmes.add(w)
@@ -260,6 +291,9 @@ def corregir(t, it, es, conocida, nombres=()):
                 cambios[k] = _como(w, y)
             elif not caste and not conocida(w):
                 y = parecida(w, l) if not w[:1].isupper() or l == 'de' or k == a or len(w) > 7 and w not in nombres else None
+                if not y and l == 'de' and 'b' in x:             # «aussehlieblich»: la ß
+                    y = next((z for m in re.finditer('b', x) for s in [x[:m.start()] + 'ss' + x[m.end():]] for z in [s if s in lista(l) else parecida(s, l)] if z), None)
+                y = y or completa(w, l, bool(re.search(r'\.[\W]*$', ws[k])))
                 p = None if y else partir(w, l)
                 if p and w[:1].isupper() and not (l == 'en' and p.split(' ')[0] in ('The', 'A', 'An') and len(p.split(' ')[-1]) >= 4 or k == a and ws[k][:1] in '“"«‘'):
                     p = None                                     # «Freeling», «Anhung»: un apellido, o algo que no está en la lista
@@ -297,6 +331,9 @@ def corregir(t, it, es, conocida, nombres=()):
     for k in range(len(ws) - 1):                                 # «Oxford Universily Press»
         if re.match(r'^(?:Press|Books)\b', ws[k + 1]) and re.match(r'^[A-Z][a-z]{5,}$', ws[k]) and not esta(ws[k], 'en') and not conocida(ws[k]) and k not in cambios and parecida(ws[k], 'en'):
             cambios[k] = _como(ws[k], parecida(ws[k], 'en'))
+    for k in range(1, len(ws) - 1):                              # «Differential Effects for. Males and Females»: una mota
+        if re.fullmatch(r'(?:for|of|the|and|to|with|by|from|des|les|und|der|die)\.', ws[k]) and k not in cambios and any(esta(nu(ws[k - 1]), l) and esta(nu(ws[k + 1]), l) and not (es(nu(ws[k + 1]).lower()) and es(nu(ws[k - 1]).lower())) for l in ('en', 'fr', 'de')):
+            cambios[k] = ''
     # de corrido, sin comillas ni cursiva: cinco palabras seguidas o más que no son del castellano
     k = 0
     while k < len(ws):
@@ -310,6 +347,10 @@ def corregir(t, it, es, conocida, nombres=()):
         k = max(j, k + 1)
     lista_ = []
     for k, y in sorted(cambios.items()):
+        if y == '':
+            antes, ws[k] = ws[k], ws[k][:-1]
+            lista_.append((antes, ws[k]))
+            continue
         w, antes = nu(ws[k]), ws[k]
         i = ws[k].index(w)
         ws[k] = ws[k][:i] + y + ws[k][i + len(w):]

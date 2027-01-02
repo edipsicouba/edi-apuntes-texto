@@ -1208,7 +1208,7 @@ def _en_filas(grupo, cols, der):
             dobles += 1
             choques += 'C' in es and 'S' in es
         nueva = not filas or 'C' not in es and (f[0]['col'] == 0 or len(f) > 1)
-        sola = not nueva and len(f) == 1 and es == ['S'] and len(filas) >= 3 and abs(f[0]['y'] - ant[f[0]['col']]['y'] - paso) < .25 * paso and all(len(x) == 1 for g in filas[-3:] for x in g if x) and sum(all(g) for g in filas) >= .6 * len(filas)
+        sola = not nueva and len(f) == 1 and es == ['S'] and len(filas) >= 3 and ant[f[0]['col']] and abs(f[0]['y'] - ant[f[0]['col']]['y'] - paso) < .25 * paso and all(len(x) == 1 for g in filas[-3:] for x in g if x) and sum(all(g) for g in filas) >= .6 * len(filas)
         if sola:                                                 # «21 de abril | el embarque…», «« | el gran diálogo»: una fila con la primera celda vacía
             nueva = True
             solas.add(len(filas))
@@ -1280,6 +1280,32 @@ def _caja(segs):
     return (min(s['x0'] for s in segs), min(s['y'] - s['z'] for s in segs), max(s['x1'] for s in segs), max(s['y'] + .3 * s['z'] for s in segs))
 
 
+def _cabeza_de_numeros(filas, i, cols, fs):
+    """El encabezado de un cuadro de números sin rayas, en los renglones de arriba: «Frecuencias | Porcentaje | válido | acumulado» y, más arriba, «| | Porcentaje |
+    Porcentaje». Cada palabra va en la columna que tiene abajo. Devuelve (celdas, renglones usados, pedazos) o None."""
+    k = len(cols)
+    numericas = sum(sum(bool(f[n]) and all(_cifra(s['t']) for s in f[n]) for f in fs) >= .6 * sum(bool(f[n]) for f in fs) for n in range(k))
+    if k < 3 or numericas < 2 or numericas < k - 2:
+        return None
+    cortes = [(a[1] + b[0]) / 2 for a, b in zip(cols, cols[1:])]
+    celdas, usados, segs, n = [[] for _ in cols], set(), [], i - 1
+    while n >= 0 and i - n <= 4:
+        f = filas[n]
+        z = max(s['z'] for s in f)
+        if filas[n + 1][0]['y'] - f[0]['y'] > 2.8 * z or sum(_cifra(s['t']) for s in f) > .6 * len(f) and len(f) < k - 2:
+            break
+        piezas = [x for s in f for l in s['ls'] for o in [pedazo(l)] if o for x in _cortar(o, cortes, z, .55)]
+        cabe = all(o['x0'] > (cortes[c - 1] if c else -1e9) - .8 * z and o['x1'] < (cortes[c] if c < k - 1 else 1e9) + .8 * z for c, o in piezas)
+        if not cabe or len({c for c, _ in piezas}) < 2 and not (usados and len(piezas) == 1 and piezas[0][0] and celdas[piezas[0][0]]) or max(len(o['t']) for _, o in piezas) > 45:
+            break
+        for c in {c for c, _ in piezas}:
+            celdas[c] = [o['l'] for q, o in piezas if q == c] + celdas[c]
+        usados |= {id(l) for s in f for l in s['ls']}
+        segs += f
+        n -= 1
+    return (celdas, usados, segs) if sum(map(bool, celdas)) >= max(2, k - 2) else None
+
+
 def _tramo(ls):
     """Las tablas de una parte de la hoja donde el texto va en una sola columna."""
     filas = filas_de(ls)
@@ -1298,6 +1324,10 @@ def _tramo(ls):
             solas = len(fs) > 2 or len(cols) > 2 or not any(abs(filas[n][0]['y'] - y) < 2.3 * filas[n][0]['z'] for n, y in ((i - 1, grupo[0][0]['y']), (j, grupo[-1][0]['y'])) if 0 <= n < len(filas))
             if solas and _es_tabla(fs, len(cols), choques, dudas) and not _en_parrafo(filas, i, j, izq, der):
                 out.append(dict(tipo='columnas', filas=[[[l for s in c for l in s['ls']] for c in f] for f in fs], caja=_caja([s for f in grupo for s in f])))
+                cab = _cabeza_de_numeros(filas, i, cols, fs)
+                if cab:
+                    out[-1]['filas'].insert(0, cab[0])
+                    out[-1].update(titulo=True, fuera=cab[1], caja=_caja([s for f in grupo for s in f] + cab[2]))
                 i = j
                 continue
         if len(filas[i]) in (2, 3):

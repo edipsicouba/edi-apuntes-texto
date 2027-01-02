@@ -277,6 +277,14 @@ def bajar_publico(id_, destino, tope=1 << 30, mb=0):
         import shutil
         shutil.copy(os.path.join(LOCAL, id_), destino)
         return True
+    if id_.startswith('http'):                                   # los pocos que están en la propia web del EDI, y no en el Drive
+        for k in range(3):
+            motivo = _por_enlace(id_, destino, tope)
+            if motivo == 'ok':
+                via = 'web'
+                return True
+            time.sleep(random.uniform(5, 15) * (k + 1))
+        return False
     url = f'https://drive.usercontent.google.com/download?id={id_}&export=download&confirm=t'
     prueba = os.environ.get('TANDA', '').startswith('prueba')        # las pruebas empiezan por el buzón: es lo que hay que probar
     entra = (mb or 0) <= MB_BUZON

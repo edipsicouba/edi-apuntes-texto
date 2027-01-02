@@ -184,8 +184,15 @@ def por_renglon(rs):
 
 def _franja(rs, ancho, al):
     """De dónde a dónde de la hoja hay dos renglones largos uno al lado del otro, con la calle siempre en el mismo lugar. None: no hay."""
+    v, arriba, abajo = _franjas(rs, ancho, al)
+    m = max(v, key=lambda f: f[0], default=None)
+    return None if not m or m[1] <= arriba and m[2] >= abajo else m[1:3]
+
+
+def _franjas(rs, ancho, al):
+    """Todas: ([(renglones, desde, hasta, izquierda de la calle, derecha)], altura del primer renglón de la hoja, altura del último)."""
     if len(rs) < 12 or ancho < 12 * al:
-        return None
+        return [], 0, 0
     filas = []
     for r in rs:                                                 # vienen de arriba abajo
         c = (r['y0'] + r['y1']) / 2
@@ -198,7 +205,7 @@ def _franja(rs, ancho, al):
         f = sorted(f, key=lambda r: r['x0'])
         si = len(f) == 2 and all(.28 * ancho < r['x1'] - r['x0'] < .6 * ancho and len(r['t'].split()) >= 3 for r in f) and f[1]['x0'] - f[0]['x1'] > .5 * al
         calle.append((f[0]['x1'], f[1]['x0']) if si else None)
-    mejor = None
+    todas = []
     i = 0
     while i < len(filas):
         if not calle[i]:
@@ -210,7 +217,7 @@ def _franja(rs, ancho, al):
                 a, d, j, n = max(a, calle[k][0]), min(d, calle[k][1]), k, n + 1
             elif k - j > 2 or any(r['x0'] < a - al and r['x1'] > d + al for r in filas[k][1]):
                 break
-        if n >= 5 and (mejor is None or n > mejor[0]):
+        if n >= 5:
             # el último renglón de un párrafo queda solo de su lado: también es de la franja
             while j + 1 < len(filas) and len(filas[j + 1][1]) <= 2 and all(r['x1'] < (a + d) / 2 or r['x0'] > (a + d) / 2 for r in filas[j + 1][1]) and filas[j + 1][0] - filas[j][0] < 1.9 * (filas[j][0] - filas[i][0]) / max(1, j - i) and \
                     any(r['x1'] - r['x0'] > .2 * ancho for r in filas[j + 1][1]):
@@ -218,11 +225,76 @@ def _franja(rs, ancho, al):
             while i and len(filas[i - 1][1]) <= 2 and all(r['x1'] < (a + d) / 2 or r['x0'] > (a + d) / 2 for r in filas[i - 1][1]) and filas[i][0] - filas[i - 1][0] < 1.9 * (filas[j][0] - filas[i][0]) / max(1, j - i) and \
                     any(r['x1'] - r['x0'] > .2 * ancho for r in filas[i - 1][1]):
                 i -= 1
-            mejor = (n, filas[i][0] - .4 * al, filas[j][0] + .4 * al)
+            todas.append((n, filas[i][0] - .4 * al, filas[j][0] + .4 * al, a, d))
         i = j + 1
-    if not mejor or mejor[1] <= filas[0][0] and mejor[2] >= filas[-1][0]:
+    return todas, filas[0][0], filas[-1][0]
+
+
+def franjas_mezcladas(bs):
+    """Debajo de un cuadro, o arriba de una figura, dos columnas de texto que quedaron renglón de una y renglón de la otra: en esa franja, y nada más que ahí,
+    primero la izquierda y después la derecha. Tiene que leerse mejor así. Lo que sigue arriba y abajo con la misma calle (un recuadro al lado del texto), también."""
+    rs = [r for b in bs for r in b]
+    if len(rs) < 12 or not all(r.get('l') for r in rs):
         return None
-    return mejor[1:]
+    al = sorted(r['y1'] - r['y0'] for r in rs)[len(rs) // 2] or 10
+    x0, x1 = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
+    m = lambda r: (r['y0'] + r['y1']) / 2
+    junta = lambda w: re.sub(r'(?<=[a-záéíóúñ])- (?=[a-záéíóúñ])', '', ' '.join(r['t'] for r in w))
+    hecho = False
+
+    def corre(v):                                                # una oración que baja de renglón en renglón
+        v = sorted(v, key=m)
+        return len(v) > 3 and sum(bool(re.match(r'^[a-záéíóúñ(]', b['t'])) and not re.search(r'[.:;]$', a['t']) for a, b in zip(v, v[1:])) / (len(v) - 1)
+
+    def separar(bs, v, x, firme):
+        lado = [(r['x0'] + r['x1']) / 2 > x for r in v]
+        nuevo = [sorted((r for r, s in zip(v, lado) if s == k), key=m) for k in (False, True)]
+        if min(map(len, nuevo)) < 3 or sum(p != q for p, q in zip(lado, lado[1:])) < (4 if firme else 3):
+            return None
+        if not firme:                                            # acá no hay renglones largos de los dos lados: que no sea un cuadro
+            d = sorted(min(abs(m(r) - m(q)) for q in nuevo[1]) / al for r in nuevo[0] if m(nuevo[1][0]) - al < m(r) < m(nuevo[1][-1]) + al)
+            if len(d) < 3 or max(map(corre, nuevo)) < .5 or d[len(d) // 2] <= .12 and min(map(corre, nuevo)) < .4:
+                return None
+        if fluidez(junta(nuevo[0] + nuevo[1]))[1] < fluidez(junta(v))[1] + (1.5 if firme else 0):
+            return None
+        fuera, out, puesto = {id(r) for r in v}, [], False
+        for b in bs:
+            act = []
+            for r in b:
+                if id(r) in fuera:
+                    if act:
+                        out.append(act)
+                        act = []
+                    if not puesto:
+                        out += [c for w in nuevo for c in en_bloques(w)]
+                        puesto = True
+                else:
+                    act.append(r)
+            if act:
+                out.append(act)
+        return out
+    for _, y0, y1, a, d in _franjas(por_renglon(rs), x1 - x0, al)[0]:
+        x = (a + d) / 2
+        cruza = lambda r: r['x0'] < x - .3 * al and r['x1'] > x + .3 * al
+        for zona in (0, 1, -1):
+            todos = [r for b in bs for r in b]
+            if not zona:
+                v = [r for r in todos if y0 <= m(r) <= y1]
+                if any(map(cruza, v)):
+                    break
+            else:
+                k, fin = [], y1 if zona > 0 else y0
+                for r in sorted((r for r in todos if (m(r) - fin) * zona > 0), key=lambda r: m(r) * zona):
+                    if cruza(r) or abs(m(r) - fin) > 5 * al:
+                        break
+                    k.append(r)
+                    fin = m(r)
+                k = {id(r) for r in k}
+                v = [r for r in todos if id(r) in k]
+            nb = separar(bs, v, x, not zona) if len(v) >= 6 else None
+            if nb:
+                bs, hecho = nb, True
+    return bs if hecho else None
 
 
 BAJADAS = [0]                                                    # cuántas veces empezó una figura debajo de dos columnas
@@ -237,8 +309,12 @@ def ordenar(rs, prof=0):
     al = sorted(r['y1'] - r['y0'] for r in rs)[len(rs) // 2] or 10
     x0, x1 = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
     c = _calle(rs, x0, x1, al) if prof < 4 else None
+    f = _franja(rs, x1 - x0, al) if prof < 3 else None           # dos columnas solo en una parte de la hoja: abajo hay un cuadro, por ejemplo
+    if c and f:                                                  # la calle es la del cuadro: las columnas del texto la cruzan
+        v = [r for r in rs if f[0] <= (r['y0'] + r['y1']) / 2 <= f[1]]
+        if sum(r['x0'] < c[0] - c[1] and r['x1'] > c[0] + c[1] for r in v) >= .35 * len(v):
+            c = None
     if not c:
-        f = _franja(rs, x1 - x0, al) if prof < 3 else None       # dos columnas solo en una parte de la hoja: abajo hay un cuadro, por ejemplo
         if f:
             arriba, medio, abajo = [r for r in rs if (r['y0'] + r['y1']) / 2 < f[0]], [r for r in rs if f[0] <= (r['y0'] + r['y1']) / 2 <= f[1]], [r for r in rs if (r['y0'] + r['y1']) / 2 > f[1]]
             return [g for p in (arriba, medio, abajo) if p for g in ordenar(p, prof + (1 if p is medio else 2))]

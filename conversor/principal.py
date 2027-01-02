@@ -310,15 +310,16 @@ def base(limite):
     if solo and re.match(r'armar/\d+$', solo[0]):                       # «armar/20»: arma todo de nuevo con lo ya leído, sin volver a leer
         from . import armar
         return armar.tanda(por_id, PARTE, int(solo[0].split('/')[1]), max(TRABAJOS, os.cpu_count() or 1))
-    sueltas = {}
+    sueltas, pedazos = {}, []
     if solo and re.match(r'(?:hojas|pendientes)/\d+$', solo[0]):      # «hojas/40»: solo algunas hojas de algunos textos; «pendientes/40»: los textos que faltaron
         cual, n = solo[0].split('/')
         partes = int(n)
         import gzip
         import json
         with gzip.open(os.path.join(os.path.dirname(__file__), cual + '.json.gz'), 'rt', encoding='utf-8') as f:
-            sueltas = json.load(f)                                # {id: [hoja, …]} o [id, …]
-        solo = list(sueltas)
+            sueltas = json.load(f)                                # {id: [hoja, …]}, [id, …] o [[id, [hoja, …]], …]: un libro enorme, en varios pedazos
+        pedazos = [p for p in sueltas if isinstance(p, list)] if isinstance(sueltas, list) else []
+        solo = [p[0] for p in pedazos] or list(sueltas)
         sueltas = sueltas if isinstance(sueltas, dict) else {}
     lista = [x for x in por_id.values() if not solo or solo == ['mixtos'] or x['id'] in set(solo)]
     peso = lambda x: x['mb'] + 1.5
@@ -335,6 +336,9 @@ def base(limite):
         for x in lista:
             if sueltas.get(x['id']):
                 x.update(hojas=sueltas[x['id']], pags=len(sueltas[x['id']]))
+        if pedazos:
+            de = {x['id']: x for x in lista}
+            lista = [dict(de[i], hojas=h, pags=len(h)) for i, h in pedazos if i in de]
         if solo == ['mixtos']:
             for x in lista:
                 x['pags'] = seg[x['id']][3]                   # lo que tardó la primera vez, en hojas

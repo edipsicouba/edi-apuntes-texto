@@ -12,7 +12,7 @@ import re
 
 import numpy as np
 
-from . import consenso, cursiva, notas, red, simbolos
+from . import consenso, cursiva, notas, red, sentido, simbolos, tablas
 
 LETRA = 'A-Za-zÁÉÍÓÚÜÑáéíóúüñàèìòùâêîôûäëïöçÇ'
 FIN = re.compile(r'[.:;?!…»”"\')\]]\d{0,3}$')
@@ -372,6 +372,11 @@ def indice(bs, al):
                 r.update(t=m.group(1), x0=r['l'][0][0])
                 r.pop('mg', None)
     num = [(r, _al_lado(rs, r, al, False)) for r in rs if len(r['l']) == 1 and re.fullmatch(r'\d{1,3}', r['t'])]
+    if num:                                                      # dos páginas en una hoja: el número no es de un renglón de la otra
+        a, z = min(r['x0'] for r in rs), max(r['x1'] for r in rs)
+        m = (a + z) / 2
+        if z - a > 60 * al and sum(r['x0'] < m - al and r['x1'] > m + al for r in rs) <= .05 * len(rs) and sum(r['x1'] < m + al for r in rs) >= 6 and sum(r['x0'] > m - al and len(r['t']) > 11 for r in rs) >= 4:
+            num = [(r, q) for r, q in num if not q or (q['x0'] > m - al) == (r['x0'] > m - al)]
     num = [(r, q) for r, q in num if q and len(re.findall(rf'[{LETRA}]', q['t'])) >= 4 and not re.search(r'\d$', q['t'])]
     de = {id(r): k for k, b in enumerate(bs) for r in b}
     sueltos = [(r, int(r['l'][0][2])) for r in rs if re.fullmatch(r'\d{1,2}', r['l'][0][2])]
@@ -384,6 +389,9 @@ def indice(bs, al):
     for r, q in num:                                             # los números terminan todos en el mismo lugar, y van creciendo
         col = [(a, b) for a, b in num if abs(a['x1'] - r['x1']) < .9 * al]
         v = [int(a['t']) for a, _ in sorted(col, key=lambda x: x[0]['y0'])]
+        ini = sorted(b['x0'] for _, b in col)[len(col) // 2] if col else 0
+        if q['x0'] < ini - .35 * (r['x1'] - ini):                # dos páginas en una hoja: ese renglón es de la otra
+            continue
         if len(col) >= 3 and sum(a <= b for a, b in zip(v, v[1:])) >= .8 * (len(v) - 1) and v[-1] > v[0]:
             w = q['l'][-1]
             t = re.sub(r'(?<=\w)[)»”"]?[.…·_ ]{2,}$|^[.…·_ ]+$', lambda m: m.group()[:1] if m.group()[:1] in ')»”"' else '', w[2])
@@ -1180,6 +1188,21 @@ def tomos(rs):
 
 
 # ---------------------------------------------------------------- puntos y comas
+NO_CIERRA = set('''nuestro nuestra nuestros nuestras vuestro vuestra este esta estos estas aquel aquella aquellos aquellas cada como desde hasta hacia para entre sobre según ante bajo contra
+    puede pueden debe deben podría podrían debería deberían suele suelen pero porque aunque cuando donde quien quienes cuyo cuya cuyos cuyas sino también algún alguna algunos algunas ningún ninguna
+    todo toda todos todas otro otra otros otras muchos muchas pocos pocas varios varias fueron eran será serán había habían están estaba estaban sería serían'''.split())
+ADJ = re.compile(r'(?:iv[oa]|ic[oa]|ari[oa]|ori[oa]|os[oa]|ad[oa]|id[oa]|al|ar|il|ante|ente|able|ible)(?:e?s)?$')
+
+
+def _concuerdan(a, b):
+    """¿«b» es un adjetivo que va con «a»? («zonas» «prefrontales», «identificación» «proyectiva»; no «síntoma» «clínicos»)"""
+    if len(b) < 6 or not ADJ.search(b) or a.endswith(('s', 'x')) != b.endswith('s') or ADJ.search(a) and not a.endswith(('idad', 'dades')):
+        return False
+    a_, b_ = (w[:-2] if re.search(r'(?:[dlrnz]|ion)es$', w) else w[:-1] if w.endswith('s') else w for w in (a, b))
+    fem = a_.endswith(('a', 'ción', 'cion', 'sión', 'sion', 'dad', 'tad', 'tud', 'ez', 'umbre'))
+    return not (b_.endswith('o') and fem and not a_.endswith(('ma', 'ta')) or b_.endswith('a') and a_.endswith('o'))
+
+
 def comas(rs, X, al):
     """«un río o un lago. y otros»: después de un punto no sigue una minúscula; lo que se leyó como punto era una coma."""
     n = 0
@@ -1198,7 +1221,7 @@ def comas(rs, X, al):
             a, b = cursiva.nuc(t).lower(), cursiva.nuc(s)
             if re.match(r'^\w{1,3}[.)\]]', s) or len(a) < 4 or a in consenso.ABREV or not a.isalpha() or not re.match(r'^[a-záéíóúüñ]', s) or not b.isalpha() or b != b.lower():
                 continue
-            if X.z.get(a, 0) < 3 or not X.existe(a) or not (b in 'yoeua' or len(b) > 1 and X.z.get(b, 0) >= 3.4):
+            if not (X.z.get(a, 0) >= 3 and X.existe(a) or len(a) > 7 and X.existe(a)) or not (b in 'yoeua' or len(b) > 1 and X.z.get(b, 0) >= 3.4 or len(b) > 4 and X.existe(b)):
                 continue
             if re.search(r'\.\w', t):
                 continue                                         # «en EE.UU. del»: es una abreviatura
@@ -1207,6 +1230,7 @@ def comas(rs, X, al):
                 continue                                         # «de la comida. e Sigue una rutina»: la «e» es un punto de lista
             antes = [cursiva.nuc(x[2]) for x in l[max(0, j - 2):j]]
             mota = b in ('de', 'del') and a != 'decir' and not (antes and (antes[-1] in ('de', 'del') or len(antes) > 1 and antes[0] in ('de', 'del') and antes[1] in ('la', 'las', 'los', 'un', 'una', 'su', 'sus')))
+            mota = mota or a in NO_CIERRA or b.endswith('mente') and len(b) > 7 or _concuerdan(a, b)      # «nuestro. inconciente», «la identificación. proyectiva»
             _poner(r, j, t[:-1] + ('' if mota else ','))          # «el cambio. de pañales»: una mota; «de la conciencia. de la observación»: una lista
             n += 1
     return n
@@ -1591,6 +1615,59 @@ def mitades(v, X, P):
     return v
 
 
+ESCALA = re.compile(r'(?<![^\s|])(?:[A-Z]{1,3}\s*\|?\s*){3,5}[A-Z]{1,3}(?![^\s|])')
+PEGADAS = re.compile(r'(?<![\w*/.@-])([a-záéíóúñü]{4,})([A-ZÁÉÍÓÚÑ][a-záéíóúñü]{2,})(?![\w/@])')
+
+
+NOMBRA_LETRA = set('siglo siglos capítulo capítulos letra letras variable variables vitamina inciso punto punto tomo libro parte título ley factor tipo clase grupo línea columna fila prueba puntuación puntuaciones puntaje puntajes valor'.split())
+
+
+def letra_sola(v, P):
+    """Una palabra de una letra leída como otra: «simbolizable v simbolizado», «ansiosa c indecisa», «de un extremo d otro», «los canales d calcio»."""
+    comun = lambda w: bool(re.fullmatch(r'[a-záéíóúñü]{2,}', w)) and P.conocida(w)
+    sola = [k for k in range(1, len(v) - 1) if v[k] in ('v', 'c', 'd', 'n') and comun(re.sub(r'[,;]$', '', v[k - 1])) and comun(re.sub(r'[.,;:)»”]+$', '', v[k + 1]))]
+    for k in sola:
+        w, a, b = v[k], re.sub(r'[,;]$', '', v[k - 1]), re.sub(r'[.,;:)»”]+$', '', v[k + 1])
+        if a in NOMBRA_LETRA or b in NOMBRA_LETRA or v.count(w) > 2:
+            continue
+        cand = {'v': ['y'], 'c': ['e'] if re.match(r'^h?i(?![ae])', b) else [], 'd': ['de', 'a'], 'n': ['a']}[w]
+        vale = lambda x: sentido.fluidez(f'{a} {x} {b}')
+        mejor = max(cand, key=lambda x: vale(x)[1], default=None)
+        if mejor and (w == 'v' or w == 'c' or vale(mejor)[0] and vale(mejor)[1] >= (.8 if w == 'd' else 1.6)):
+            v[k] = mejor
+    return v
+
+
+def signos_sueltos(t, P, castellano=True):
+    """Comillas y apóstrofos que quedaron mal: «en una 'desmezcla de pulsiones”», «por' parte», «un“síndrome», «no ” desconoció»; y dos rótulos pegados
+    («consecuenciasSistema»)."""
+    L = LETRA
+    if '“' in t or '”' in t:
+        t = re.sub(rf'(?<=[{L}]{{2}})“(?=[{L}¿¡]{{2}})', ' “', t)
+        t = re.sub(rf'(?<=[{L}.,;:]{{2}})”(?=[a-záéíóúñ]{{2}})', '” ', t)
+        t = re.sub(r"(?<![^\s(¿¡«])['‘]([^'‘’“”\"]{3,140})”", lambda m: '“' + m[1] + '”' if t[:m.start()].count('“') <= t[:m.start()].count('”') else m[0], t)
+        t = re.sub(r"“([^'‘’“”\"]{3,140})['’](?=[\s.,;:)?!]|$)(?![^“”]{0,80}”)", r'“\1”', t)
+    if "'" in t or '’' in t or '‘' in t:
+        t = re.sub(r"(?<=\S) ['’‘`´](?= [^\s\d])", '', t)         # «Barcelona, ' 1977» no: puede ser un año
+        if castellano:
+            abre = lambda k: bool(re.search(r"(?<![^\s(¿¡«“\"])['‘][^'‘’]{0,160}$", t[:k]))
+            t = re.sub(rf"(?<=[a-záéíóúñ]{{2}})['’](?= [a-záéíóúñ])", lambda m: m[0] if abre(m.start()) else '', t)
+        cierra = lambda k: bool(re.match(rf"['’‘][^'‘’]{{1,160}}['’](?![{L}])", t[k:]))
+        t = re.sub(rf"(?<= )['’‘](?=[a-záéíóúñ]{{3}})", lambda m: m[0] if cierra(m.start()) else '', t)
+    for s, abre_ in (('”', '“'), ('»', '«')):                    # «no ” desconoció esta problemática»: un signo solo, que no cierra nada
+        if f' {s} ' in t:
+            t = re.sub(rf'(?<=\S) {s}(?= [^\s])', lambda m: m[0][1:] if t[:m.start()].count(abre_) > t[:m.start()].count(s) else '', t)
+    if '|' in t:
+        t = ESCALA.sub(lambda m: ' | '.join(re.findall(r'[A-Z]{1,3}', m[0])) if '|' in m[0] and len(re.findall(r'[A-Z]{1,3}', m[0])) >= 4 else m[0], t)      # «TD| D N A | TA»
+    def uno_solo(m):                                             # «en cuenta;. una mujer», «para protección,.»: uno de los dos es una mota
+        w, s, sig = m[1], m[3], m[4] or ''
+        if s == '..' or sig.isdigit() or s[0] == '.' and (len(w) < 5 or not P.conocida(w.lower())):
+            return m[0]
+        return w + m[2] + ('.' if '.' in s and not sig.islower() else ',' if ',' in s else ';' if ';' in s else ':' if ':' in s else s[0])
+    t = re.sub(rf'([{L}]{{2,}})([)»”*]*)([.,;:]{{2}})(?=\s+[«“"(¿¡*]*(\w)|\s*$)', uno_solo, t)
+    return PEGADAS.sub(lambda m: m[1] + ' ' + m[2] if P.conocida(m[1]) and P.conocida(m[2].lower()) and not P.conocida(m[0]) else m[0], t)
+
+
 def parrafo(t, X, P, castellano=True):
     """Lo que solo se ve con la oración entera: palabras que quedaron en dos pedazos («repercu: tir», «la pobla ción»), confusiones de las palabras
     cortas («cl hombre»), puntos que eran comas o motas, y versalitas a medio leer («LEvINSON»)."""
@@ -1721,7 +1798,7 @@ def parrafo(t, X, P, castellano=True):
             v[k] = m.group(1) + _normal(c, altas > .6 * len(con), X, P) + m.group(3)
         elif len(con) >= (3 if k else 5) and altas >= len(con) - 1 and re.fullmatch(r'(?:El|La|Los|Las|De|Del|En|Y|Un|Una|Por|Con|Al|Para|Que)', c) and sum(1 for w in v if re.match(r'^[A-Z][a-z]', w)) <= 2:
             v[k] = m.group(1) + c.upper() + m.group(3)           # «EL DESARROLLO DE La VIDA»
-    return ' '.join(v)
+    return signos_sueltos(' '.join(letra_sola(v, P) if castellano else v), P, castellano)
 
 
 ETIQUETA = re.compile(r'^(?:[•·●○◦■□▪►§¶–—-]|\*{1,3}|\(?\d{1,3}[+-]?[.,:)°ºª-]{0,2}|\[\d{1,3}\]|\(?[a-zA-Z][.,):]|[A-Z][a-z\d]:|\(?[ivxIVX]{1,5}[.)]|[%s]{1,3})$' % notas.CIFRA)
@@ -1978,6 +2055,122 @@ def hoja(q, X=None, castellano=True, cuantas=None):
         rayas(rs, cuantas)
     if castellano and X:
         comas(rs, X, al)
+
+
+def repetidos(q):
+    """Un pedazo de renglón leído dos veces, solo y adentro del renglón entero («D N A» y «TD D N A TA», en el mismo lugar): queda el entero."""
+    rs = sorted((r for b in q['bs'] for r in b if r.get('l')), key=_medio)
+    dice = lambda w: w[2].strip('.,;:|').lower()
+    sacar = set()
+    for i, r in enumerate(rs):
+        al, n = max(1.0, r['y1'] - r['y0']), len(r['l'])
+        for k in range(max(0, i - 14), min(len(rs), i + 15)):
+            s = rs[k]
+            if k == i or id(s) in sacar or len(s['l']) < n or len(s['l']) == n and k > i or abs(_medio(s) - _medio(r)) > .55 * max(al, s['y1'] - s['y0']):
+                continue
+            if all(any(dice(w) == dice(v) and min(w[1], v[1]) - max(w[0], v[0]) > .5 * max(.1, min(w[1] - w[0], v[1] - v[0])) for v in s['l']) for w in r['l']):
+                sacar.add(id(r))
+                break
+    if sacar:
+        _sin(q['bs'], sacar)
+        q['bs'] = [b for b in q['bs'] if b]
+    return len(sacar)
+
+
+NO_CIERRA_ETIQUETA = re.compile(r'(?:^|\s)(?:de|del|la|el|los|las|lo|y|e|o|u|en|al|a|por|con|para|que|se|un|una|su|sus|sobre|entre|como|sin|desde|hasta|según)$|[a-záéíóúñ]-$', re.I)
+
+
+def etiquetas_de_figura(q):
+    """En un esquema hay carteles uno al lado del otro: «Equipo de» | «Desvíos del», y abajo «Tierra» | «Vuelo». Leídos de lado a lado dan «Equipo de Desvíos del Tierra
+    Vuelo». Cada cartel se lee entero, de arriba abajo, si así las palabras se siguen mejor que de costado."""
+    todos = [r for b in q['bs'] for r in b]
+    rs = [r for r in todos if r.get('l') and not tablas.CARACTER.search(r['t'])]
+    if len(rs) < 3:
+        return 0
+    al = _alto(rs)
+    W = max(r['x1'] for r in rs) - min(r['x0'] for r in rs)
+    ps = [dict(p, de=id(r)) for r in rs for p in consenso.tramos([r])]
+    filas = []
+    for p in sorted(ps, key=_medio):
+        if filas and _medio(p) - filas[-1][0] < .5 * al and all(min(p['x1'], k['x1']) - max(p['x0'], k['x0']) < .3 * min(p['x1'] - p['x0'], k['x1'] - k['x0']) for k in filas[-1][1]):
+            filas[-1][1].append(p)
+        else:
+            filas.append((_medio(p), [p]))
+    filas = [sorted(f, key=lambda p: p['x0']) for _, f in filas]
+    corta = lambda p: p['x1'] - p['x0'] < .42 * W and len(p['l']) <= 7
+    varias = [len(f) > 1 and all(map(corta, f)) and all(b['x0'] - a['x1'] > 1.5 * al for a, b in zip(f, f[1:])) for f in filas]
+    regiones, i = [], 0
+    while i < len(filas):
+        if not varias[i]:
+            i += 1
+            continue
+        j = i
+        while j + 1 < len(filas) and all(p['x1'] - p['x0'] < .5 * W for p in filas[j + 1]) and min(map(_medio, filas[j + 1])) - max(map(_medio, filas[j])) < 5 * al and not any(b['x0'] - a['x1'] < 1.5 * al for a, b in zip(filas[j + 1], filas[j + 1][1:])):
+            j += 1
+        while i > (regiones[-1][1] + 1 if regiones else 0) and all(map(corta, filas[i - 1])) and min(map(_medio, filas[i])) - max(map(_medio, filas[i - 1])) < 3 * al:
+            i -= 1
+        regiones.append((i, j))
+        i = j + 1
+    hechas = 0
+    minus = lambda t: bool(re.match(r'^[(«“"]?[a-záéíóúüñ]', t))
+    for i, j in regiones:
+        zona = [p for f in filas[i:j + 1] for p in f]
+        if j - i < 1 or sum(varias[i:j + 1]) < 1 or len(zona) < 4:
+            continue
+        padre, hijo = {}, {}
+        for b in sorted(zona, key=_medio):
+            ops = []
+            for a in zona:
+                h = b['y0'] - a['y1']
+                if a is b or id(a) in hijo or not .5 * al < _medio(b) - _medio(a) < 1.75 * al or h > .8 * al:
+                    continue
+                junto = min(a['x1'], b['x1']) - max(a['x0'], b['x0'])
+                centro = abs((a['x0'] + a['x1']) / 2 - (b['x0'] + b['x1']) / 2)
+                if junto > .5 * min(a['x1'] - a['x0'], b['x1'] - b['x0']) and (centro < 1.3 * al or abs(a['x0'] - b['x0']) < .7 * al):
+                    ops.append((min(centro, abs(a['x0'] - b['x0'])), id(a), a))
+            if ops:
+                a = min(ops, key=lambda o: o[:2])[2]
+                padre[id(b)], hijo[id(a)] = a, b
+        baja = sum(bool(NO_CIERRA_ETIQUETA.search(padre[id(b)]['t'])) or minus(b['t']) and not re.search(r'[.:;]$', padre[id(b)]['t']) for b in zona if id(b) in padre)
+        cruza = sum(minus(b['t']) and id(b) not in padre or bool(NO_CIERRA_ETIQUETA.search(a['t'])) and id(a) not in hijo for f in filas[i:j + 1] for a, b in zip(f, f[1:]))
+        if baja < 2 or baja <= 2 * cruza:
+            continue
+        grupos = []
+        for p in zona:
+            if id(p) not in padre:
+                g = [p]
+                while id(g[-1]) in hijo:
+                    g.append(hijo[id(g[-1])])
+                grupos.append(g)
+        fila_de = {id(p): k for k, f in enumerate(filas) for p in f}
+        grupos.sort(key=lambda g: (fila_de[id(g[0])], g[0]['x0']))
+        if [id(p) for g in grupos for p in g] == [id(p) for p in zona] and len({p['de'] for p in zona}) == len(zona):
+            continue                                             # ya venía así
+        mios = {p['de'] for p in zona}
+        for g in grupos:
+            for k, p in enumerate(g):
+                p.pop('de')
+                p.update(b=('cartel', hechas, id(g[0])), id=None)
+                p['sigue' if k else 'abre'] = True
+            g[-1]['cierra'] = True
+        out, puesto = [], False
+        for b in q['bs']:
+            act = []
+            for r in b:
+                if id(r) in mios:
+                    if act:
+                        out.append(act)
+                        act = []
+                    if not puesto:
+                        out += grupos
+                        puesto = True
+                else:
+                    act.append(r)
+            if act:
+                out.append(act)
+        q['bs'] = out
+        hechas += 1
+    return hechas
 
 
 def numeros_de_indice(q):
